@@ -585,8 +585,9 @@ call; closing the window to the tray keeps it running. A call you hang up or
 decline leaves the screen at once; one the other side ends, declines, or
 misses, or one that could not connect, says so for a second and a half.
 
-In a video call the other side's picture fills the window and yours sits in the
-top corner, mirrored for your self-view. Other people see the camera's normal
+In a video call the other side's picture fits above the bottom bar.
+Your mirrored preview starts in the top corner and can be dragged anywhere
+within the video area. Other people see the camera's normal
 orientation. The camera button turns your camera off and on; in a voice call it
 asks the other side to switch to video, and when they ask, the call screen says
 so and the same button answers. A computer without a camera, or with one another
@@ -594,7 +595,7 @@ program is using, still takes part in a video call: you see the other side, and
 your camera stays off.
 
 Use **Pop out call window** to move the call into its own window. It opens at a
-3:4 size, and you can drag your self-view anywhere within that window. On
+3:4 size and keeps the controls below the video. On
 Hyprland, the pop-out opens as a floating window automatically.
 
 Your picture follows the connection. A call starts at a moderate quality and
@@ -609,9 +610,9 @@ connection.
 Choose a microphone and speaker in **Settings → Calls** for voice and video
 calls. Both start on **System default**. If a headset is missing from the
 list, connect it and click **Refresh devices**. Video calls start with the
-first camera. The device menus appear above the call buttons, even before
-you answer. Changes there apply only to that call. Use the speaker button
-to hide or show the menus.
+first camera. Open **Devices** with the three-dot button at the bottom left to change the
+microphone, speaker or camera, even before you answer. Changes there apply
+only to that call.
 If a selected device disappears, the call falls back to the default and
 the call screen says so. Cameras come through Video4Linux on Linux, AVFoundation on
 macOS (which asks once for permission), and Media Foundation on Windows. The

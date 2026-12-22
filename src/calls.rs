@@ -1028,6 +1028,15 @@ impl CameraEncoder {
         })
     }
 
+    /// Keyframe spacing and bits per frame depend on the measured rate even
+    /// when we still encode every frame. Keep the bitrate reserved for video.
+    fn reconfigure_cadence(&mut self, plan: &SendPlan) -> std::result::Result<(), openh264::Error> {
+        let mut next = Self::new(plan)?;
+        next.set_bitrate(self.wanted);
+        *self = next;
+        Ok(())
+    }
+
     fn set_bitrate(&mut self, bitrate: u32) {
         self.wanted = bitrate;
     }
@@ -1185,25 +1194,17 @@ fn capture_frames(
         // fraction, so the frames sent stay close to the step's rate.
         if let Some(measured) = cadence.observe(captured) {
             let next = SendPlan::new(plan.full, measured, plan.setting);
-            if next.every != plan.every {
-                match CameraEncoder::new(&next) {
-                    Ok(fresh) => {
-                        encoder = fresh;
-                        clock.respace(next.sent_fps());
-                        plan = next;
-                        countdown = 0;
-                        log::info!(
-                            "[CALL] camera runs at {measured:.1} fps, sending {}",
-                            plan.describe()
-                        );
-                    }
-                    Err(error) => {
-                        log::warn!("[CALL] the camera encoder could not restart: {error}")
-                    }
+            match encoder.reconfigure_cadence(&next) {
+                Ok(()) => {
+                    clock.respace(next.sent_fps());
+                    plan = next;
+                    countdown = 0;
+                    log::info!(
+                        "[CALL] camera runs at {measured:.1} fps, sending {}",
+                        plan.describe()
+                    );
                 }
-            } else {
-                plan.camera_fps = measured;
-                clock.respace(plan.sent_fps());
+                Err(error) => log::warn!("[CALL] the camera encoder could not restart: {error}"),
             }
         }
         if !send {
@@ -4462,6 +4463,52 @@ mod tests {
             .expect("the decoder reads it")
             .expect("a picture");
         assert_eq!(decoded.dimensions(), (width, height));
+    }
+
+    #[test]
+    fn measured_fps_restarts_video_with_decodable_motion_at_the_same_stride() {
+        use openh264::formats::YUVSource as _;
+        let size = (160, 120);
+        let setting = crate::video_rate::Setting {
+            bitrate: 700_000,
+            tier: 1,
+        };
+        let initial = SendPlan::new(size, 30.0, setting);
+        let measured = SendPlan::new(size, 15.0, setting);
+        assert_eq!(initial.every, measured.every);
+        let mut encoder = CameraEncoder::new(&initial).unwrap();
+        encoder.set_bitrate(500_000);
+        let chroma = vec![128; size.0 * size.1 / 4];
+        let encode = |encoder: &mut CameraEncoder, x: usize| {
+            let mut luma = vec![16; size.0 * size.1];
+            for row in luma.chunks_exact_mut(size.0) {
+                row[x..x + 32].fill(210);
+            }
+            encoder
+                .encode(
+                    &Yuv420 {
+                        y: &luma,
+                        u: &chroma,
+                        v: &chroma,
+                        size,
+                    },
+                    false,
+                )
+                .unwrap()
+        };
+        encode(&mut encoder, 0);
+        encoder.reconfigure_cadence(&measured).unwrap();
+        let mut decoder = openh264::decoder::Decoder::new().unwrap();
+        for x in [16, 48, 80] {
+            let frame = encode(&mut encoder, x);
+            let picture = decoder
+                .decode(&frame)
+                .unwrap()
+                .expect("a new receiver sees motion");
+            assert!(picture.y()[x + 16] > 150);
+            assert!(picture.y()[x - 8] < 70);
+            assert_eq!(encoder.applied, Some(500_000));
+        }
     }
 
     /// A grainy frame: a gradient under a layer of noise, which costs an encoder what a real

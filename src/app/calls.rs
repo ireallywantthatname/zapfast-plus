@@ -342,7 +342,7 @@ impl App {
         let incoming = update.direction == CallDirection::Incoming;
         let was_live = self.call_live() && !other_account;
         if !finished && (!was_live || ringing) {
-            self.call_devices_open = true;
+            self.call_devices_open = false;
         }
         if update.phase == CallPhase::Placing {
             update
@@ -1407,8 +1407,8 @@ mod tests {
         assert_eq!(call.phase, CallPhase::Placing);
         assert_eq!(call.generation, generation);
         assert_eq!(call.microphone.as_deref(), Some("headset"));
-        assert!(app.call_devices_open);
-        app.call_devices_open = false;
+        assert!(!app.call_devices_open);
+        app.call_devices_open = true;
         assert!(call.video);
         assert!(app.call_surface_open());
         assert!(app.call_live_here(ADA), "the header offers to hang up");
@@ -1425,8 +1425,8 @@ mod tests {
         // The protocol moves it on: offer out, the peer's phone rings, answered.
         app.handle_call_update(outgoing(generation, CallPhase::Dialing));
         assert!(
-            !app.call_devices_open,
-            "a phase update respects a collapsed picker"
+            app.call_devices_open,
+            "a phase update keeps the device menu open"
         );
         assert_eq!(app.call.as_ref().unwrap().phase, CallPhase::Dialing);
         assert_eq!(app.call_tone(), None, "no device has said it rings");

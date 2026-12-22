@@ -251,6 +251,41 @@ pub fn strip(app: &mut App, ui: &mut egui::Ui) {
         });
 }
 
+/// The bottom bar keeps the same height while the device menu is open.
+struct CallLayout {
+    video: Rect,
+    bar: Rect,
+    buttons: Rect,
+}
+
+impl CallLayout {
+    fn new(area: Rect, popout: bool) -> Self {
+        let inset = if popout { POPOUT_PADDING } else { PADDING };
+        let screen = area.expand(inset);
+        let inner = screen.shrink2(vec2(inset, 10.0));
+        let buttons = inner.with_min_y(inner.bottom() - CONTROL);
+        let top = buttons.top() - 10.0;
+        Self {
+            bar: screen.with_min_y(top),
+            video: screen.with_max_y(top),
+            buttons,
+        }
+    }
+
+    fn draw(&self, ui: &mut egui::Ui, app: &mut App, call: &CallUpdate, palette: &Palette) {
+        let bar = self.bar;
+        ui.painter().rect_filled(bar, 0.0, palette.window);
+        ui.painter().hline(
+            bar.x_range(),
+            bar.top(),
+            egui::Stroke::new(1.0, palette.outline),
+        );
+        bottom_row(ui, self.buttons, CONTROL, |ui| {
+            controls(ui, app, call, palette)
+        });
+    }
+}
+
 /// A call that is up, coming up, or just over.
 #[allow(clippy::too_many_arguments)]
 fn live(
@@ -264,14 +299,14 @@ fn live(
     popout: bool,
 ) {
     let locale = app.locale;
-    let screen = area.expand(if popout { POPOUT_PADDING } else { PADDING });
-    // The peer's picture fills the window when there is one, and everything
-    // else is drawn over it.
+    let layout = CallLayout::new(area, popout);
+    let inset = if popout { POPOUT_PADDING } else { PADDING };
+    let area = layout.video.shrink(inset);
     let remote = (call.video && call.remote_video)
         .then(|| app.call_remote_frame.clone())
         .flatten();
     if let Some(image) = &remote {
-        let at = fit_inside(screen, image_size(image));
+        let at = fit_inside(layout.video, image_size(image));
         let texture = call_texture(
             ui,
             &mut app.call_remote_texture,
@@ -284,15 +319,7 @@ fn live(
     own_preview(ui, app, call, palette, area, popout);
     if remote.is_none() {
         ui.vertical_centered(|ui| {
-            let room = (area.height()
-                - CONTROL
-                - 40.0
-                - if app.call_devices_open {
-                    PICKER_HEIGHT
-                } else {
-                    0.0
-                })
-            .max(0.0);
+            let room = area.height().max(0.0);
             let size = (room * 0.38).clamp(0.0, 168.0);
             ui.add_space(((room - size - 92.0 - notes_height(call)) / 2.0).max(0.0));
             if call.group.as_ref().is_some_and(|group| group.link) {
@@ -376,13 +403,7 @@ fn live(
 
     corner_buttons(ui, app, call, area, remote.is_some(), popout);
 
-    let controls_row = bottom_row(ui, area, CONTROL, |ui| controls(ui, app, call, palette));
-    if app.call_devices_open && call.phase.is_live() {
-        let above = area.with_max_y(controls_row.top() - 20.0);
-        bottom_row(ui, above, PICKER_HEIGHT, |ui| {
-            devices(ui, app, call, palette)
-        });
-    }
+    layout.draw(ui, app, call, palette);
 }
 
 /// Stepping back to the chat, popping out, always-on-top, and full screen,
@@ -511,6 +532,15 @@ fn own_preview(
         let bounds = preview_movement_bounds(area, popout);
         let default_pos = preview_default_pos(bounds, size);
         let id = ui.id().with(("call-local-preview-area", popout));
+        // The main call surface is itself a foreground Area. Keep the preview
+        // above it even when clicking the surface brings it to the front.
+        // The pop-out uses a CentralPanel below the foreground already.
+        if !popout {
+            ui.ctx().set_sublayer(
+                ui.layer_id(),
+                egui::LayerId::new(egui::Order::Foreground, id),
+            );
+        }
         let preview =
             movable_preview_area(id, bounds, default_pos, size).show(ui.ctx(), |preview_ui| {
                 let (at, _) = preview_ui.allocate_exact_size(size, egui::Sense::hover());
@@ -718,7 +748,7 @@ fn control(
     .inner
 }
 
-/// Mute, the device pickers, and hang up.
+/// Mute, camera and hang up.
 fn controls(ui: &mut egui::Ui, app: &mut App, call: &CallUpdate, palette: &Palette) {
     let locale = app.locale;
     let live = call.phase.is_live();
@@ -726,11 +756,11 @@ fn controls(ui: &mut egui::Ui, app: &mut App, call: &CallUpdate, palette: &Palet
     // library refuses to turn a group's voice call into one, so no button
     // offers it.
     let camera = call.group.is_none() || call.video;
-    let buttons = if camera { 4.0 } else { 3.0 };
+    let buttons = if camera { 3.0 } else { 2.0 };
     {
-        ui.spacing_mut().item_spacing.x = CONTROL_GAP;
         let width = buttons * CONTROL + (buttons - 1.0) * CONTROL_GAP;
-        ui.add_space(((ui.available_width() - width) / 2.0).max(0.0));
+        device_menu(ui, app, call, palette, width);
+        ui.spacing_mut().item_spacing.x = CONTROL_GAP;
 
         // The engine's own mute, which also tells the peer.
         let (icon, tip, fill, tint) = if call.muted {
@@ -780,17 +810,6 @@ fn controls(ui: &mut egui::Ui, app: &mut App, call: &CallUpdate, palette: &Palet
             app.actions.push(Action::SetCallCamera(!call.camera_on));
         }
 
-        let open = app.call_devices_open;
-        let tip = gettext(locale, "Devices");
-        let (fill, tint) = if open {
-            (palette.text, palette.window)
-        } else {
-            (palette.surface_active, palette.text)
-        };
-        if control(ui, Icon::Volume2, fill, tint, &tip, live).clicked() {
-            app.call_devices_open = !open;
-        }
-
         let tip = gettext(locale, "Hang up");
         if control(
             ui,
@@ -805,6 +824,52 @@ fn controls(ui: &mut egui::Ui, app: &mut App, call: &CallUpdate, palette: &Palet
             app.actions.push(Action::HangupCall);
         }
     }
+}
+
+/// Anchor Devices at the left edge while centering the remaining actions
+/// against the entire bar, including the space occupied by Devices.
+fn device_menu(
+    ui: &mut egui::Ui,
+    app: &mut App,
+    call: &CallUpdate,
+    palette: &Palette,
+    actions_width: f32,
+) {
+    let left = ((ui.available_width() - actions_width) / 2.0).max(0.0);
+    if !call.phase.is_live() {
+        ui.add_space(left);
+        return;
+    }
+    ui.spacing_mut().item_spacing.x = 0.0;
+    let mut open = app.call_devices_open;
+    let button = theme::icon_button(
+        ui,
+        Icon::Ellipsis,
+        20.0,
+        if open {
+            palette.text
+        } else {
+            palette.secondary
+        },
+        palette.text,
+        &gettext(app.locale, "Devices"),
+    );
+    ui.add_space((left - button.rect.width()).max(4.0));
+    if button.clicked() {
+        open = !open;
+    }
+    if open {
+        egui::Popup::from_response(&button)
+            .open_bool(&mut open)
+            .align(egui::RectAlign::TOP_START)
+            .gap(8.0)
+            .layout(Layout::top_down(Align::Min))
+            .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
+            .frame(widgets::menu_frame(palette))
+            .width(248.0)
+            .show(|ui| devices(ui, app, call, palette));
+    }
+    app.call_devices_open = open;
 }
 
 /// The microphone and speaker pickers. Each one rebinds a live stream, so
@@ -832,22 +897,8 @@ fn devices(ui: &mut egui::Ui, app: &mut App, call: &CallUpdate, palette: &Palett
         .collect();
     let mut actions = Vec::new();
     {
-        let pickers = if call.video { 3.0 } else { 2.0 };
-        let gap = if ui.available_width() < 500.0 {
-            6.0
-        } else {
-            16.0
-        };
-        let width = ((ui.available_width() - (pickers - 1.0) * gap) / pickers).clamp(1.0, PICKER);
-        let row = pickers * width + (pickers - 1.0) * gap;
-        ui.spacing_mut().item_spacing.x = 0.0;
-        ui.add_space(((ui.available_width() - row) / 2.0).max(0.0));
-        let background = Rect::from_min_size(
-            egui::pos2(ui.cursor().left(), ui.max_rect().top()),
-            vec2(row, PICKER_HEIGHT),
-        );
-        ui.painter()
-            .rect_filled(background.expand(4.0), 8.0, palette.window);
+        let width = 232.0;
+        let gap = 8.0;
         Picker {
             width,
             salt: "call-microphone",
@@ -888,10 +939,6 @@ fn devices(ui: &mut egui::Ui, app: &mut App, call: &CallUpdate, palette: &Palett
     }
     app.actions.extend(actions);
 }
-
-/// The width of one device picker, and the height of the row they make.
-const PICKER: f32 = 200.0;
-const PICKER_HEIGHT: f32 = 60.0;
 
 /// One device picker: its title with an icon, and what the machine has.
 struct Picker<'a> {
@@ -1000,7 +1047,7 @@ fn ringing(
 ) {
     let locale = app.locale;
     ui.vertical_centered(|ui| {
-        let room = (area.height() - CONTROL - 46.0 - PICKER_HEIGHT).max(0.0);
+        let room = (area.height() - CONTROL - 46.0).max(0.0);
         let size = (room * 0.36).min(160.0);
         ui.add_space(((room - size - 128.0) / 2.0).max(0.0));
         widgets::avatar(ui, palette, who.peer, &call.chat, size, who.picture);
@@ -1020,15 +1067,10 @@ fn ringing(
             faces(ui, palette, &joined);
         }
     });
-    let above = area.with_max_y(area.bottom() - CONTROL - 46.0);
-    bottom_row(ui, above, PICKER_HEIGHT, |ui| {
-        devices(ui, app, call, palette)
-    });
     bottom_row(ui, area, CONTROL + 26.0, |ui| {
         let gap = 72.0;
+        device_menu(ui, app, call, palette, 2.0 * CONTROL + gap);
         ui.spacing_mut().item_spacing.x = gap;
-        let width = 2.0 * CONTROL + gap;
-        ui.add_space(((ui.available_width() - width) / 2.0).max(0.0));
         let decline = gettext(locale, "Decline");
         if answer(
             ui,
@@ -1208,14 +1250,11 @@ fn group_live(
     });
     corner_buttons(ui, app, call, area, false, popout);
 
-    let controls_row = bottom_row(ui, area, CONTROL, |ui| controls(ui, app, call, palette));
-    let mut bottom = controls_row.top() - 20.0;
-    if app.call_devices_open && call.phase.is_live() {
-        let above = area.with_max_y(controls_row.top() - 20.0);
-        let pickers = bottom_row(ui, above, PICKER_HEIGHT, |ui| {
-            devices(ui, app, call, palette)
-        });
-        bottom = pickers.top() - 16.0;
+    let layout = CallLayout::new(area, popout);
+    layout.draw(ui, app, call, palette);
+    let mut bottom = layout.video.bottom() - 10.0;
+    if bottom <= header.bottom() + 12.0 {
+        return;
     }
     // What moved under the call, between the tiles and the controls.
     let notes_height = notes_height(call);
@@ -1262,7 +1301,7 @@ fn group_live(
     }
     let grid = Rect::from_min_max(
         egui::pos2(area.left(), header.bottom() + 12.0),
-        egui::pos2(area.right(), bottom.max(header.bottom() + 60.0)),
+        egui::pos2(area.right(), bottom.max(header.bottom() + 12.0)),
     );
     let rects = tile_grid(tiles.len(), grid, TILE_GAP);
     let you = gettext(locale, "You").into_owned();
@@ -1581,6 +1620,24 @@ mod tests {
             mirror_uv_x(crop),
             Rect::from_min_max(egui::pos2(0.8, 0.1), egui::pos2(0.2, 0.9))
         );
+    }
+
+    #[test]
+    fn video_and_preview_stay_clear_of_the_call_bar() {
+        for (size, popout) in [
+            (vec2(960.0, 1068.0), false),
+            (POPOUT_SIZE, true),
+            (POPOUT_MIN_SIZE, true),
+        ] {
+            let window = Rect::from_min_size(egui::Pos2::ZERO, size);
+            let pad = if popout { POPOUT_PADDING } else { PADDING };
+            let area = window.shrink(pad);
+            let layout = CallLayout::new(area, popout);
+            assert!(layout.bar.contains_rect(layout.buttons));
+            assert_eq!(layout.video.bottom(), layout.bar.top());
+            let bounds = preview_movement_bounds(layout.video.shrink(pad), popout);
+            assert!(bounds.is_positive() && layout.video.contains_rect(bounds));
+        }
     }
 
     #[test]
