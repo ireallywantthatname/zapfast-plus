@@ -949,6 +949,7 @@ fastframe_icons::icons! {
         ListChecks => "list-checks",
         CircleAlert => lucide "circle-alert",
         CircleCheck => lucide "circle-check",
+        Status => "status",
         CircleX => lucide "circle-x",
         Clock => lucide "clock",
         Contact => "contact",

@@ -1190,6 +1190,34 @@ pub enum Command {
         community_parent: Option<ChatId>,
         parent_name: Option<String>,
     },
+    /// Refreshes WhatsApp Communities and their linked subgroups from WhatsApp.
+    RefreshCommunities,
+    /// Internal result of refreshing participating communities and their subgroups.
+    CommunitiesLoaded {
+        session: u64,
+        generation: u64,
+        /// Each participating community paired with whether its subgroup list
+        /// was fetched successfully (`false` preserves cached subgroups).
+        communities: Vec<(crate::model::CommunityInfo, bool)>,
+    },
+    /// Internal failure when participating communities could not be refreshed.
+    CommunitiesRefreshFailed {
+        session: u64,
+        generation: u64,
+        error: String,
+    },
+    /// Joins a subgroup inside a community.
+    JoinCommunitySubgroup {
+        community: ChatId,
+        subgroup: ChatId,
+    },
+    /// Internal result of joining a community subgroup.
+    JoinSubgroupResult {
+        session: u64,
+        community: ChatId,
+        subgroup: ChatId,
+        result: Result<(), String>,
+    },
     /// Internal pairing-code result.
     PairCode {
         result: Result<String, String>,
@@ -1498,6 +1526,16 @@ pub enum Event {
     Chats(Vec<Chat>),
     /// Every label in creation order. Chats carry the labels they wear.
     Labels(Vec<crate::model::Label>),
+    /// Participating WhatsApp Communities and their linked subgroups.
+    Communities(Vec<crate::model::CommunityInfo>),
+    /// Failed attempt to refresh participating WhatsApp Communities.
+    CommunitiesRefreshFailed(String),
+    /// Outcome of joining a community subgroup.
+    SubgroupJoined {
+        community: ChatId,
+        subgroup: ChatId,
+        error: Option<String>,
+    },
     /// Unsent text stored for each chat, sent once at startup.
     Drafts(Vec<(ChatId, String)>),
     /// The starred messages of one chat, for the mark in the conversation.

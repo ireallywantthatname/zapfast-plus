@@ -13,6 +13,18 @@ use super::widgets;
 
 pub fn show(app: &mut App, ui: &mut egui::Ui) {
     search_keyboard(app, ui);
+    list_panel(app, ui, |app, ui| {
+        header(app, ui);
+        body(app, ui);
+    });
+}
+
+/// The resizable list column shared by Chats, Calls, Status and Communities.
+pub(super) fn list_panel(
+    app: &mut App,
+    ui: &mut egui::Ui,
+    contents: impl FnOnce(&mut App, &mut egui::Ui),
+) {
     let palette = app.palette;
     // A saved or dragged sidebar must leave room for the group composer,
     // including its controls, at the current window size.
@@ -27,10 +39,7 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
                 .fill(palette.sidebar())
                 .inner_margin(Margin::ZERO),
         );
-    let response = panel.show(ui, |ui| {
-        header(app, ui);
-        body(app, ui);
-    });
+    let response = panel.show(ui, |ui| contents(app, ui));
     let width = response.response.rect.width();
     if (width - app.settings.sidebar_width).abs() > 1.0 {
         app.settings.sidebar_width = width;
@@ -63,6 +72,8 @@ pub fn full_show(app: &mut App, ui: &mut egui::Ui) {
 fn body(app: &mut App, ui: &mut egui::Ui) {
     if app.page == Page::Calls {
         super::calls::list(app, ui);
+    } else if app.page == Page::Communities {
+        super::communities::list(app, ui);
     } else {
         list(app, ui);
     }
@@ -172,7 +183,7 @@ fn header(app: &mut App, ui: &mut egui::Ui) {
                     let buttons_width = header_buttons_width(ui, &buttons) + room.right;
                     if app.page == Page::Calls && app.new_call {
                         new_call_header(app, ui, 20.0, buttons_width);
-                    } else if app.page != Page::Calls && app.show_starred {
+                    } else if app.page == Page::Chats && app.show_starred {
                         if theme::icon_button(
                             ui,
                             Icon::ArrowLeft,
@@ -193,7 +204,7 @@ fn header(app: &mut App, ui: &mut egui::Ui) {
                             palette.text,
                             buttons_width,
                         );
-                    } else if app.page != Page::Calls && (app.show_archived || app.locked_folder) {
+                    } else if app.page == Page::Chats && (app.show_archived || app.locked_folder) {
                         if theme::icon_button(
                             ui,
                             Icon::ArrowLeft,
@@ -253,6 +264,8 @@ fn header(app: &mut App, ui: &mut egui::Ui) {
 fn tab_title(page: &Page) -> &'static str {
     if *page == Page::Calls {
         "Calls"
+    } else if *page == Page::Communities {
+        "Communities"
     } else {
         "Chats"
     }
@@ -290,6 +303,21 @@ fn new_call_header(app: &mut App, ui: &mut egui::Ui, title: f32, buttons: f32) {
 fn search_and_filters(app: &mut App, ui: &mut egui::Ui) {
     let palette = app.palette;
     let width = ui.available_width();
+    if app.page == Page::Communities {
+        let mut text = app.communities_search.clone();
+        let hint = crate::i18n::gettext(app.locale, "Search communities or groups");
+        widgets::search_field(
+            ui,
+            &palette,
+            egui::Id::new("communities-search"),
+            &mut text,
+            hint.as_ref(),
+            width,
+        )
+        .tab_stop(Stop::Search);
+        app.communities_search = text;
+        return;
+    }
     if app.page == Page::Calls {
         let hint = crate::i18n::gettext(app.locale, "Search name or number");
         let (id, mut text) = if app.new_call {
@@ -344,6 +372,7 @@ fn search_and_filters(app: &mut App, ui: &mut egui::Ui) {
 enum HeaderButton {
     NewChat,
     NewCall,
+    RefreshCommunities,
     HideList,
 }
 
@@ -375,6 +404,9 @@ fn header_buttons(ctx: &egui::Context, calls: bool) -> Vec<HeaderButton> {
 /// The buttons the list header draws for what it shows: none over the
 /// new-call list or the starred messages, whose Back leads out of them.
 fn list_header_buttons(app: &App, ctx: &egui::Context) -> Vec<HeaderButton> {
+    if app.page == Page::Communities {
+        return vec![HeaderButton::RefreshCommunities];
+    }
     let calls = app.page == Page::Calls;
     if (calls && app.new_call) || (!calls && app.show_starred) {
         return Vec::new();
@@ -416,6 +448,21 @@ fn header_button_row(app: &mut App, ui: &mut egui::Ui, buttons: &[HeaderButton],
                 .clicked()
                 {
                     app.actions.push(Action::ShowNewCall(true));
+                }
+            }
+            HeaderButton::RefreshCommunities => {
+                if theme::icon_button(
+                    ui,
+                    Icon::Refresh,
+                    HEADER_ICON,
+                    palette.secondary,
+                    palette.text,
+                    crate::i18n::gettext(app.locale, "Refresh communities").as_ref(),
+                )
+                .tab_stop(Stop::NewChat)
+                .clicked()
+                {
+                    app.actions.push(Action::RefreshCommunities);
                 }
             }
             HeaderButton::HideList => {
@@ -507,7 +554,7 @@ fn macos_header(app: &mut App, ui: &mut egui::Ui) {
                 let buttons = list_header_buttons(app, ui.ctx());
                 if app.page == Page::Calls && app.new_call {
                     new_call_header(app, ui, 16.0, header_buttons_width(ui, &buttons));
-                } else if app.page != Page::Calls && app.show_starred {
+                } else if app.page == Page::Chats && app.show_starred {
                     if theme::icon_button(
                         ui,
                         Icon::ArrowLeft,
@@ -528,7 +575,7 @@ fn macos_header(app: &mut App, ui: &mut egui::Ui) {
                         palette.text,
                         header_buttons_width(ui, &buttons),
                     );
-                } else if app.page != Page::Calls && (app.show_archived || app.locked_folder) {
+                } else if app.page == Page::Chats && (app.show_archived || app.locked_folder) {
                     if theme::icon_button(
                         ui,
                         Icon::ArrowLeft,
@@ -1118,6 +1165,7 @@ fn list(app: &mut App, ui: &mut egui::Ui) {
     #[cfg(test)]
     ui.ctx().data_mut(|data| {
         data.insert_temp(list_offset_id(), output.state.offset.y);
+        data.insert_temp(egui::Id::new("chat-scroll-rect"), output.inner_rect);
         data.insert_temp(list_offset_id().with("id"), output.id);
     });
 }
@@ -1684,30 +1732,30 @@ fn row(app: &mut App, ui: &mut egui::Ui, chat: &Chat) -> egui::Response {
             stamp_galley.clone(),
             stamp_color,
         );
-        let comm_tag: Option<(f32, String)> = if blur_row {
-            None
-        } else if let Some(comm) = chat.community_name.as_deref().filter(|s| !s.is_empty()) {
-            let clipped = if comm.chars().count() > 18 {
-                let head: String = comm.chars().take(17).collect();
-                format!("{head}…")
-            } else {
-                comm.to_owned()
-            };
-            let galley =
-                ui.painter()
-                    .layout_no_wrap(clipped.clone(), theme::semibold(10.5), palette.accent);
-            Some((galley.size().x + 12.0, clipped))
-        } else if chat.is_community {
-            let label = crate::i18n::gettext(app.locale, "Community").into_owned();
-            let galley =
-                ui.painter()
-                    .layout_no_wrap(label.clone(), theme::semibold(10.5), palette.accent);
-            Some((galley.size().x + 12.0, label))
-        } else {
-            None
-        };
-        let tag_reserve = comm_tag.as_ref().map_or(0.0, |(width, _)| width + 6.0);
-        let name_width = (right - stamp_galley.size().x - 8.0 - left - tag_reserve).max(0.0);
+        let mut name_right = right - stamp_galley.size().x - 8.0;
+        // A community's chat says which community, or Announcements, on a
+        // small badge at the name line's end, so the row keeps its height.
+        if !blur_row && let Some((badge, color)) = super::communities::chat_badge(app, chat) {
+            let line_height = ui
+                .painter()
+                .layout_no_wrap("A".to_owned(), theme::medium(14.5), palette.text)
+                .size()
+                .y;
+            // At most half the room, so the chat's own name stays readable.
+            let width = super::communities::paint_card_badge(
+                ui,
+                &palette,
+                &badge,
+                color,
+                (name_right - left) * 0.5,
+                name_right,
+                name_top + line_height / 2.0,
+            );
+            if width > 0.0 {
+                name_right -= width + 6.0;
+            }
+        }
+        let name_width = (name_right - left).max(0.0);
         let name_font = if unread {
             theme::semibold(14.5)
         } else {
@@ -1720,30 +1768,6 @@ fn row(app: &mut App, ui: &mut egui::Ui, chat: &Chat) -> egui::Response {
         };
         let name = widgets::line(ui, shown_title, name_font, palette.text, name_width, 1);
         name.paint(ui, pos2(left, name_top), palette.text);
-        if let Some((tag_w, label)) = comm_tag {
-            let tag_x =
-                (left + name.size().x + 6.0).min(right - stamp_galley.size().x - 8.0 - tag_w);
-            if tag_x >= left + 20.0 {
-                let galley =
-                    ui.painter()
-                        .layout_no_wrap(label, theme::semibold(10.5), palette.accent);
-                let size = vec2(galley.size().x + 12.0, galley.size().y + 4.0);
-                let pill = Rect::from_min_size(pos2(tag_x, name_top - 1.0), size);
-                ui.painter().rect(
-                    pill,
-                    egui::CornerRadius::same(99),
-                    palette.accent.gamma_multiply(0.15),
-                    egui::Stroke::new(1.0, palette.accent.gamma_multiply(0.45)),
-                    egui::StrokeKind::Inside,
-                );
-                ui.painter().galley(
-                    pos2(pill.left() + 6.0, pill.top() + 2.0),
-                    galley,
-                    palette.accent,
-                );
-            }
-        }
-
         // Leave room for badges beside the latest-message preview.
         let mut badge_right = right;
         let line_y = rect.top() + 38.0;
@@ -2065,10 +2089,23 @@ pub(super) fn compact_list(app: &mut App, ui: &mut egui::Ui) {
     {
         scroll_area = scroll_area.vertical_scroll_offset(offset);
     }
+    // While the rail shows only part of this column, egui would reveal a
+    // focused avatar in that part, and the rail then scrolls the column
+    // under it. The rail scrolls first; the avatar is revealed in the whole
+    // column the frame after.
+    let column_shown = ui
+        .clip_rect()
+        .contains_rect(ui.available_rect_before_wrap());
+    let refocus_id = ui.make_persistent_id("rail-refocus");
+    let refocus = ui
+        .ctx()
+        .data_mut(|data| data.remove_temp::<crate::model::ChatId>(refocus_id))
+        .filter(|_| !copy);
     // Alt+Up/Down reveals the chat it opens here too.
     let target_row = app
         .scroll_chat_into_view
         .as_ref()
+        .or(refocus.as_ref())
         .filter(|_| !copy)
         .and_then(|target| chats.iter().position(|chat| chat.id == *target));
     if let Some(target_row) = target_row {
@@ -2104,13 +2141,15 @@ pub(super) fn compact_list(app: &mut App, ui: &mut egui::Ui) {
         }
         for chat in &chats[range] {
             let response = ui
-                .push_id(("chat", &chat.id), |ui| compact_row(app, ui, chat))
+                .push_id(("chat", &chat.id), |ui| {
+                    compact_row(app, ui, chat, column_shown)
+                })
                 .inner;
             if response.clicked() && !app.locked_folder_open() && !app.show_archived {
                 app.actions.push(Action::KeepUnread(chat.id.clone()));
             }
             if response.has_focus() {
-                focused = Some(response);
+                focused = Some((response, chat.id.clone()));
             }
         }
         focused
@@ -2118,10 +2157,15 @@ pub(super) fn compact_list(app: &mut App, ui: &mut egui::Ui) {
     // The rail itself scrolls in a short window. The inner scroll area has
     // consumed the avatar's focus target; reveal its viewport in the outer
     // one as well, so a focused avatar cannot stay clipped by the rail.
-    if let Some(mut focused) = output.inner {
+    if let Some((mut focused, chat)) = output.inner {
+        let revealing = focused.gained_focus() && !column_shown;
         focused.rect = output.inner_rect;
         focused.interact_rect = focused.rect.intersect(ui.clip_rect());
         theme::reveal_focus_in(ui, &focused);
+        if revealing && !copy {
+            ui.ctx().data_mut(|data| data.insert_temp(refocus_id, chat));
+            ui.ctx().request_repaint();
+        }
     }
     if !copy {
         ui.ctx().data_mut(|data| {
@@ -2190,14 +2234,16 @@ fn compact_locked_id() -> egui::Id {
 
 /// One avatar in the collapsed chat list: a click opens the chat, hovering
 /// names it, and unread chats carry the same badge as a full row.
-fn compact_row(app: &mut App, ui: &mut egui::Ui, chat: &Chat) -> egui::Response {
+fn compact_row(app: &mut App, ui: &mut egui::Ui, chat: &Chat, reveal: bool) -> egui::Response {
     let palette = app.palette;
     let title = app.chat_title(chat);
     let selected = app.open_chat.as_deref() == Some(chat.id.as_str());
     let (rect, response) =
         ui.allocate_exact_size(vec2(ui.available_width(), COMPACT_CELL), Sense::click());
     // A short window leaves the rail's avatars little more than one row.
-    theme::reveal_focus_in(ui, &response);
+    if reveal {
+        theme::reveal_focus_in(ui, &response);
+    }
     response.widget_info(|| {
         egui::WidgetInfo::selected(
             egui::WidgetType::SelectableLabel,
@@ -3371,6 +3417,44 @@ mod tests {
             );
         }
         assert!(app.actions.contains(&Action::OpenLockedFolder));
+    }
+
+    #[test]
+    fn status_scrollbar_aligns_with_chats() {
+        let (_directory, mut app, ids, ctx) = rail_app(32);
+        app.settings.sidebar_width = 400.0;
+        for id in ids {
+            app.gb.statuses.push(crate::gb::StatusEntry {
+                id: id.clone(),
+                sender: id,
+                sender_name: None,
+                timestamp: crate::util::now(),
+                kind: crate::gb::StatusKind::Text,
+                text: None,
+                media_path: None,
+                mime: None,
+                deleted_by_sender: false,
+                viewed: false,
+                viewers: Vec::new(),
+            });
+        }
+        let mut render = |page, key: &str| {
+            app.page = page;
+            let mut output = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(1200.0, 600.0))),
+                    ..Default::default()
+                },
+                |ui| super::super::main_view(&mut app, ui, false),
+            );
+            output.textures_delta.clear();
+            ctx.data(|data| data.get_temp::<Rect>(egui::Id::new(key)))
+                .unwrap()
+        };
+        let chats = render(Page::Chats, "chat-scroll-rect");
+        let status = render(Page::Status, "status-scroll-rect");
+        assert_eq!(status.right_bottom(), chats.right_bottom());
+        assert_eq!(status.width(), chats.width());
     }
 
     #[test]

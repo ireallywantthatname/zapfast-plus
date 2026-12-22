@@ -969,15 +969,23 @@ wearing it, channels included. A label is one more chip: picking it lets go of
 the other chips, it does not narrow search or the archive. Click the active
 label chip again, or **All**, to see every chat.
 
-A thin rail runs down the left of the chat list: **Chats** and **Calls**
-(`Ctrl+Shift+1` and `Ctrl+Shift+2`, Command on macOS) at the top;
-**Starred**, **Archived** and **Locked** (while you have archived or locked
-chats), **Settings**, and your own picture (the account switcher) at the
-bottom. The one on screen is lit. The chat list's header keeps its title, **New
+A thin rail runs down the left of the chat list. At the top, open **Chats**,
+**Calls**, **Status** or **Communities** with `Ctrl+Shift+1` through
+`Ctrl+Shift+4` respectively (Command on macOS). The active tab is highlighted.
+The tabs share the list width. Drag the divider to resize it.
+
+In **Status**, select a contact to view their updates or choose **Publish**
+to share your own. In **Communities**, search for a community or group,
+open its announcements, or select the community to see all its groups.
+Choose **Join** on an available group to join it.
+
+At the bottom are **Starred**, **Archived** and **Locked** (while you have
+archived or locked chats), **Settings**, and your own picture (the account
+switcher). The chat list's header keeps its title, **New
 chat**, and the button beside it (`Ctrl+B`), which hides the list: the chats'
 avatars then fill the rail between its top and bottom buttons. Unread chats
 show their badge, hovering names a chat, clicking opens it, and `Ctrl+B` or
-the button under **Calls** brings the full list back.
+the button under **Communities** brings the full list back.
 In a short window, scroll the rail to reach its lower buttons. Tab and
 Shift+Tab bring the focused button into view, too.
 
