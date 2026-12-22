@@ -4395,6 +4395,7 @@ fn call_bubbles_sample(app: &mut App) {
 }
 
 pub fn call_sample(app: &mut App, incoming: bool, video: bool) {
+    app.call_devices_open = true;
     let chat = SAMPLES[0].id;
     app.call = Some(CallUpdate {
         generation: 1,

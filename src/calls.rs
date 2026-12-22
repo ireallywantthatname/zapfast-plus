@@ -293,6 +293,17 @@ pub enum DeviceKind {
     Camera,
 }
 
+impl crate::settings::CallAudioSettings {
+    pub fn resolve(&self, list: &DeviceList, video: bool) -> ResolvedDevices {
+        let mut devices =
+            resolve_devices(list, self.microphone.clone(), self.speaker.clone(), None);
+        if !video {
+            devices.camera = None;
+        }
+        devices
+    }
+}
+
 /// What a set of selections resolved to against the machine's own list.
 #[derive(Clone, Debug, Default)]
 pub struct ResolvedDevices {
@@ -435,18 +446,23 @@ pub fn is_offer(action: &CallAction) -> bool {
 // ---------------------------------------------------------------------------
 
 /// Lists microphones, speakers and cameras for the call screen.
-///
-/// They come from rodio, the same layer a call opens them through, so a picker offers what a call
-/// can actually take, on every platform: PipeWire or ALSA, CoreAudio, WASAPI.
 pub fn devices() -> DeviceList {
     DeviceList {
-        microphones: audio_devices(crate::call_audio::microphones()),
-        speakers: audio_devices(crate::call_audio::speakers()),
         cameras: cameras(),
+        ..audio_device_list()
     }
 }
 
-/// Wraps the names rodio reports as the call screen's device entries.
+/// Settings only needs audio endpoints.
+pub fn audio_device_list() -> DeviceList {
+    DeviceList {
+        microphones: audio_devices(crate::call_audio::microphones()),
+        speakers: audio_devices(crate::call_audio::speakers()),
+        cameras: Vec::new(),
+    }
+}
+
+/// Wraps the names fastframe-audio reports as the call screen's device entries.
 fn audio_devices(found: Vec<(String, String)>) -> Vec<AudioDevice> {
     found
         .into_iter()
@@ -1864,17 +1880,20 @@ impl Call {
     /// `cancel` is read once more right before anything is sent: a call hung up while its devices
     /// were still being checked fails with [`Cancelled`] and never rings the peer. Once the offer
     /// is out the library owns it, so a later hang-up goes through [`Call::hangup`] instead.
-    #[allow(clippy::too_many_arguments)]
     pub async fn place(
         client: &Arc<Client>,
         generation: u64,
         chat: String,
         video: bool,
-        microphone: Option<String>,
-        speaker: Option<String>,
-        camera: Option<String>,
+        devices: ResolvedDevices,
         cancel: &AtomicBool,
     ) -> Result<(Self, Option<async_channel::Receiver<VideoTick>>)> {
+        let ResolvedDevices {
+            microphone,
+            speaker,
+            camera,
+            lost_devices,
+        } = devices;
         let peer: Jid = chat
             .parse()
             .map_err(|error| anyhow!("not a WhatsApp JID: {error}"))?;
@@ -1955,7 +1974,7 @@ impl Call {
                 microphone,
                 speaker_device: speaker,
                 camera,
-                lost_devices: Vec::new(),
+                lost_devices,
                 group: None,
                 join_task: None,
             },
@@ -1966,6 +1985,16 @@ impl Call {
     /// Records an incoming offer so the UI can ask the user. No media exists until they answer,
     /// and answering opens the system's default devices unless others are picked meanwhile.
     pub fn ringing(chat: String, incoming: Box<IncomingCall>, video: bool) -> Self {
+        Self::ringing_with_audio(chat, incoming, video, &Default::default())
+    }
+
+    /// Seed the ringing pickers without opening audio before the user answers.
+    pub fn ringing_with_audio(
+        chat: String,
+        incoming: Box<IncomingCall>,
+        video: bool,
+        audio: &crate::settings::CallAudioSettings,
+    ) -> Self {
         let call_id = incoming.action.call_id().to_owned();
         let group = GroupRoster::of_offer(&incoming);
         log::info!(
@@ -1990,8 +2019,8 @@ impl Call {
             speaker: None,
             video_pipe: None,
             remote_video: false,
-            microphone: None,
-            speaker_device: None,
+            microphone: audio.microphone.clone(),
+            speaker_device: audio.speaker.clone(),
             camera: None,
             lost_devices: Vec::new(),
             camera_wanted: false,
@@ -2013,11 +2042,19 @@ impl Call {
         generation: u64,
         token: String,
         video: bool,
-        camera: Option<String>,
+        devices: ResolvedDevices,
         cancel: &AtomicBool,
         done: async_channel::Sender<std::result::Result<CallHandle, String>>,
     ) -> Result<(Self, Option<async_channel::Receiver<VideoTick>>)> {
-        if let Some(missing) = missing_audio_device_off_thread(None, None).await {
+        let ResolvedDevices {
+            microphone,
+            speaker,
+            camera,
+            lost_devices,
+        } = devices;
+        if let Some(missing) =
+            missing_audio_device_off_thread(microphone.clone(), speaker.clone()).await
+        {
             return Err(anyhow!("no {missing} is available; a call needs one"));
         }
         let mut pipe = None;
@@ -2034,8 +2071,8 @@ impl Call {
             return Err(Cancelled.into());
         }
         let far_end = crate::call_audio::FarEnd::new();
-        let (mic, mic_rx) = AudioInput::spawn(None, &far_end);
-        let (output, output_tx) = AudioOutput::spawn(None, &far_end);
+        let (mic, mic_rx) = AudioInput::spawn(microphone.clone(), &far_end);
+        let (output, output_tx) = AudioOutput::spawn(speaker.clone(), &far_end);
         let endpoints = pipe
             .as_ref()
             .map(|(pipeline, _)| (pipeline.source(), pipeline.sink()));
@@ -2083,10 +2120,10 @@ impl Call {
                 rang: std::time::Instant::now(),
                 video_pipe,
                 remote_video: false,
-                microphone: None,
-                speaker_device: None,
+                microphone,
+                speaker_device: speaker,
                 camera,
-                lost_devices: Vec::new(),
+                lost_devices,
                 group: Some(GroupRoster {
                     link: true,
                     ..GroupRoster::default()
@@ -2109,14 +2146,22 @@ impl Call {
         generation: u64,
         chat: String,
         video: bool,
-        camera: Option<String>,
+        devices: ResolvedDevices,
         cancel: &AtomicBool,
         done: async_channel::Sender<std::result::Result<CallHandle, GroupRefusal>>,
     ) -> Result<(Self, Option<async_channel::Receiver<VideoTick>>)> {
+        let ResolvedDevices {
+            microphone,
+            speaker,
+            camera,
+            lost_devices,
+        } = devices;
         let group: Jid = chat
             .parse()
             .map_err(|error| anyhow!("not a WhatsApp JID: {error}"))?;
-        if let Some(missing) = missing_audio_device_off_thread(None, None).await {
+        if let Some(missing) =
+            missing_audio_device_off_thread(microphone.clone(), speaker.clone()).await
+        {
             return Err(anyhow!("no {missing} is available; a call needs one"));
         }
         let mut pipe = None;
@@ -2131,8 +2176,8 @@ impl Call {
             return Err(Cancelled.into());
         }
         let far_end = crate::call_audio::FarEnd::new();
-        let (mic, mic_rx) = AudioInput::spawn(None, &far_end);
-        let (output, output_tx) = AudioOutput::spawn(None, &far_end);
+        let (mic, mic_rx) = AudioInput::spawn(microphone.clone(), &far_end);
+        let (output, output_tx) = AudioOutput::spawn(speaker.clone(), &far_end);
         let endpoints = pipe
             .as_ref()
             .map(|(pipeline, _)| (pipeline.source(), pipeline.sink()));
@@ -2197,10 +2242,10 @@ impl Call {
                 rang: std::time::Instant::now(),
                 video_pipe,
                 remote_video: false,
-                microphone: None,
-                speaker_device: None,
+                microphone,
+                speaker_device: speaker,
                 camera,
-                lost_devices: Vec::new(),
+                lost_devices,
                 group: Some(GroupRoster {
                     own,
                     ..GroupRoster::default()
@@ -3642,6 +3687,44 @@ mod tests {
                 label: "Laptop Camera".to_owned(),
             }],
         }
+    }
+
+    #[test]
+    fn call_audio_defaults_survive_restart_and_missing_devices() {
+        let list = machine();
+        let mut settings: crate::settings::Settings = serde_json::from_str("{}").unwrap();
+        assert_eq!(settings.call_audio, Default::default());
+        let mic = Some(list.microphones[0].id.clone());
+        let speaker = Some(list.speakers[0].id.clone());
+        settings.call_audio = crate::settings::CallAudioSettings {
+            microphone: mic.clone(),
+            speaker: speaker.clone(),
+        };
+        let saved = serde_json::to_string(&settings).unwrap();
+        let loaded: crate::settings::Settings = serde_json::from_str(&saved).unwrap();
+        let audio = loaded.call_audio;
+        for video in [false, true] {
+            let chosen = audio.resolve(&list, video);
+            assert_eq!(chosen.microphone, mic);
+            assert_eq!(chosen.speaker, speaker);
+            assert_eq!(chosen.camera.is_some(), video);
+            let mut incoming = Call::ringing_with_audio(
+                GROUP.to_owned(),
+                Box::new(group_offer(Vec::new())),
+                video,
+                &audio,
+            );
+            assert_eq!(incoming.selections(), (mic.clone(), speaker.clone(), None));
+            incoming.set_microphone(None);
+            assert_eq!(incoming.selections().0, None);
+        }
+        let mut unplugged = machine();
+        unplugged.microphones[0].id = "other".into();
+        let fallback = audio.resolve(&unplugged, false);
+        assert_eq!(fallback.microphone, None);
+        assert_eq!(fallback.speaker, speaker);
+        assert_eq!(fallback.lost_devices.len(), 1);
+        assert_eq!(audio.resolve(&list, false).microphone, mic);
     }
 
     /// The pickers list what rodio reports, each device named and labelled.

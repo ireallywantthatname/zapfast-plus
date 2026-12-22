@@ -606,10 +606,14 @@ the other side can rebuild a lost packet instead of freezing until the next
 full picture; it comes out of the same budget, so the call uses no more of your
 connection.
 
-Calls open the system's default microphone and speaker, and the first camera.
-The pickers move a call to another device while it runs without changing your
-system's defaults; a device that goes away falls back to the default, and the
-call screen says so. Cameras come through Video4Linux on Linux, AVFoundation on
+Choose a microphone and speaker in **Settings → Calls** for voice and video
+calls. Both start on **System default**. If a headset is missing from the
+list, connect it and click **Refresh devices**. Video calls start with the
+first camera. The device menus appear above the call buttons, even before
+you answer. Changes there apply only to that call. Use the speaker button
+to hide or show the menus.
+If a selected device disappears, the call falls back to the default and
+the call screen says so. Cameras come through Video4Linux on Linux, AVFoundation on
 macOS (which asks once for permission), and Media Foundation on Windows. The
 Flatpak is allowed its devices for this, since Flatpak has no narrower
 permission for cameras. On Linux, YU12 (I420) cameras, including Iriun Webcam,

@@ -267,20 +267,14 @@ impl Worker {
             self.emit_call(placing.not_placed());
             return;
         };
-        // A call opens on the system's default devices; the call screen's pickers move it to
-        // others while it runs.
         let devices = self.emit_call_devices().await;
-        let camera = video
-            .then(|| calls::default_camera(&devices, None))
-            .flatten();
+        let resolved = self.call_audio.resolve(&devices, video);
         let placed = Call::place(
             &client,
             generation,
             chat.to_string(),
             video,
-            None,
-            None,
-            camera,
+            resolved,
             &cancel,
         )
         .await;
@@ -341,16 +335,14 @@ impl Worker {
             return;
         };
         let devices = self.emit_call_devices().await;
-        let camera = video
-            .then(|| calls::default_camera(&devices, None))
-            .flatten();
+        let resolved = self.call_audio.resolve(&devices, video);
         let (done, answers) = async_channel::bounded(1);
         let placed = Call::place_group(
             &client,
             generation,
             chat.to_string(),
             video,
-            camera,
+            resolved,
             &cancel,
             done,
         )
@@ -424,12 +416,10 @@ impl Worker {
             return;
         };
         let devices = self.emit_call_devices().await;
-        let camera = video
-            .then(|| calls::default_camera(&devices, None))
-            .flatten();
+        let resolved = self.call_audio.resolve(&devices, video);
         let (done, answers) = async_channel::bounded(1);
         let joined =
-            Call::join_link(&client, generation, token, video, camera, &cancel, done).await;
+            Call::join_link(&client, generation, token, video, resolved, &cancel, done).await;
         match joined {
             Ok((call, frames)) => {
                 let (tx, events) = async_channel::bounded(1);
@@ -881,7 +871,8 @@ impl Worker {
             return;
         }
         let video = calls::offer_is_video(action);
-        let call = Call::ringing(chat, Box::new(incoming.clone()), video);
+        let call =
+            Call::ringing_with_audio(chat, Box::new(incoming.clone()), video, &self.call_audio);
         let update = call.update();
         self.call = Some(CallRuntime::new(call, None));
         self.emit_call_devices().await;

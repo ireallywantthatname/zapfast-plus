@@ -581,8 +581,10 @@ pub enum Command {
     SetCallSpeaker(Option<String>),
     /// Switches the current call's camera node.
     SetCallCameraDevice(Option<String>),
-    /// Lists the microphones, speakers and cameras the call screen offers.
-    RefreshCallDevices,
+    /// Defaults for future calls, shared by all accounts.
+    SetCallAudio(crate::settings::CallAudioSettings),
+    /// Refresh the settings pickers without querying cameras.
+    RefreshCallAudio,
     /// Reads the account's call entries for the Calls page.
     LoadCallLog,
     /// Sends a played receipt for a voice message.

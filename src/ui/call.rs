@@ -284,8 +284,17 @@ fn live(
     own_preview(ui, app, call, palette, area, popout);
     if remote.is_none() {
         ui.vertical_centered(|ui| {
-            ui.add_space(area.height() * 0.16);
-            let size = (area.height() * 0.26).clamp(96.0, 168.0);
+            let room = (area.height()
+                - CONTROL
+                - 40.0
+                - if app.call_devices_open {
+                    PICKER_HEIGHT
+                } else {
+                    0.0
+                })
+            .max(0.0);
+            let size = (room * 0.38).clamp(0.0, 168.0);
+            ui.add_space(((room - size - 92.0 - notes_height(call)) / 2.0).max(0.0));
             if call.group.as_ref().is_some_and(|group| group.link) {
                 // A call link has no chat and no face: its own sign instead.
                 let (rect, _) = ui.allocate_exact_size(Vec2::splat(size), egui::Sense::hover());
@@ -824,9 +833,23 @@ fn devices(ui: &mut egui::Ui, app: &mut App, call: &CallUpdate, palette: &Palett
     let mut actions = Vec::new();
     {
         let pickers = if call.video { 3.0 } else { 2.0 };
-        let width = pickers * PICKER + (pickers - 1.0) * 16.0;
-        ui.add_space(((ui.available_width() - width) / 2.0).max(0.0));
+        let gap = if ui.available_width() < 500.0 {
+            6.0
+        } else {
+            16.0
+        };
+        let width = ((ui.available_width() - (pickers - 1.0) * gap) / pickers).clamp(1.0, PICKER);
+        let row = pickers * width + (pickers - 1.0) * gap;
+        ui.spacing_mut().item_spacing.x = 0.0;
+        ui.add_space(((ui.available_width() - row) / 2.0).max(0.0));
+        let background = Rect::from_min_size(
+            egui::pos2(ui.cursor().left(), ui.max_rect().top()),
+            vec2(row, PICKER_HEIGHT),
+        );
+        ui.painter()
+            .rect_filled(background.expand(4.0), 8.0, palette.window);
         Picker {
+            width,
             salt: "call-microphone",
             icon: Icon::Mic,
             title: &gettext(locale, "Microphone"),
@@ -836,8 +859,9 @@ fn devices(ui: &mut egui::Ui, app: &mut App, call: &CallUpdate, palette: &Palett
             palette,
         }
         .show(ui, &mut actions, Action::SetCallMicrophone);
-        ui.add_space(16.0);
+        ui.add_space(gap);
         Picker {
+            width,
             salt: "call-speaker",
             icon: Icon::Volume2,
             title: &gettext(locale, "Speaker"),
@@ -848,8 +872,9 @@ fn devices(ui: &mut egui::Ui, app: &mut App, call: &CallUpdate, palette: &Palett
         }
         .show(ui, &mut actions, Action::SetCallSpeaker);
         if call.video {
-            ui.add_space(16.0);
+            ui.add_space(gap);
             Picker {
+                width,
                 salt: "call-camera",
                 icon: Icon::Video,
                 title: &gettext(locale, "Camera"),
@@ -870,6 +895,7 @@ const PICKER_HEIGHT: f32 = 60.0;
 
 /// One device picker: its title with an icon, and what the machine has.
 struct Picker<'a> {
+    width: f32,
     salt: &'a str,
     icon: Icon,
     title: &'a str,
@@ -897,14 +923,22 @@ impl Picker<'_> {
             .or_else(|| self.current.map(str::to_owned))
             .unwrap_or_else(|| self.default_label.to_owned());
         ui.vertical(|ui| {
-            ui.set_width(PICKER);
+            ui.set_width(self.width);
+            ui.spacing_mut().item_spacing.x = 4.0;
             ui.horizontal(|ui| {
                 theme::icon(ui, self.icon, 13.0, self.palette.secondary);
-                theme::text(ui, self.title, theme::medium(12.0), self.palette.secondary);
+                ui.add(
+                    egui::Label::new(
+                        egui::RichText::new(self.title)
+                            .font(theme::medium(12.0))
+                            .color(self.palette.secondary),
+                    )
+                    .truncate(),
+                );
             });
             egui::ComboBox::from_id_salt(self.salt)
                 .selected_text(label)
-                .width(PICKER)
+                .width(self.width)
                 .truncate()
                 .show_ui(ui, |ui| {
                     if ui
@@ -966,8 +1000,9 @@ fn ringing(
 ) {
     let locale = app.locale;
     ui.vertical_centered(|ui| {
-        ui.add_space(area.height() * 0.18);
-        let size = (area.height() * 0.24).clamp(96.0, 160.0);
+        let room = (area.height() - CONTROL - 46.0 - PICKER_HEIGHT).max(0.0);
+        let size = (room * 0.36).min(160.0);
+        ui.add_space(((room - size - 128.0) / 2.0).max(0.0));
         widgets::avatar(ui, palette, who.peer, &call.chat, size, who.picture);
         ui.add_space(18.0);
         theme::text(ui, who.peer, theme::bold(26.0), palette.text);
@@ -984,6 +1019,10 @@ fn ringing(
             ui.add_space(16.0);
             faces(ui, palette, &joined);
         }
+    });
+    let above = area.with_max_y(area.bottom() - CONTROL - 46.0);
+    bottom_row(ui, above, PICKER_HEIGHT, |ui| {
+        devices(ui, app, call, palette)
     });
     bottom_row(ui, area, CONTROL + 26.0, |ui| {
         let gap = 72.0;
