@@ -340,12 +340,6 @@ jobs:
             \( -name '*.AppImage' -o -name '*.deb' -o -name '*.rpm' \) \
             -exec cp {} dist/linux-packages/ \;
           ls -la dist/linux-packages/
-      - name: Smoke-test the x86_64 AppImage
-        run: |
-          set -- dist/linux-packages/zapfast-*-x86_64.AppImage
-          test "$#" -eq 1
-          chmod +x "$1"
-          "$1" --appimage-extract-and-run --version | grep -Ex 'zapfast [0-9]+\.[0-9]+\.[0-9]+.*'
       - name: Attest Linux packages
         uses: crmne/native-packages/.github/actions/attest@25a4214d2f203357c84b069f39de7c17c0be6253 # v0.11.0
         with:
@@ -355,6 +349,60 @@ jobs:
           name: linux-packages
           path: dist/linux-packages/*
           if-no-files-found: error
+
+  linux-installation:
+    name: Install release packages (${{ matrix.os }}, ${{ matrix.image }})
+    needs: [release-source, linux-packages]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, ubuntu-24.04-arm]
+        image: [debian:12-slim, ubuntu:24.04, debian:13-slim, fedora:latest, opensuse/leap:16.0]
+        include:
+          - os: ubuntu-24.04
+            target: linux-amd64
+            deb-arch: amd64
+            arch: x86_64
+          - os: ubuntu-24.04-arm
+            target: linux-arm64
+            deb-arch: arm64
+            arch: aarch64
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ needs.release-source.outputs.commit }}
+          persist-credentials: false
+      - uses: actions/download-artifact@v7
+        with:
+          name: linux-packages
+          path: dist/linux-packages
+      - name: Install and remove packages in a clean container
+        shell: bash
+        env:
+          IMAGE: ${{ matrix.image }}
+          TARGET: ${{ matrix.target }}
+          DEB_ARCH: ${{ matrix.deb-arch }}
+          ARCH: ${{ matrix.arch }}
+        run: |
+          packages="dist/install-test/packages/$TARGET"
+          mkdir -p "$packages/deb" "$packages/rpm"
+          cp dist/linux-packages/*_"$DEB_ARCH".deb "$packages/deb/"
+          cp dist/linux-packages/*."$ARCH".rpm "$packages/rpm/"
+          bash packaging/test-install.sh "$IMAGE" dist/install-test
+      - name: Run the AppImage
+        if: matrix.image == 'ubuntu:24.04'
+        shell: bash
+        env:
+          ARCH: ${{ matrix.arch }}
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends libasound2t64 libpipewire-0.3-0t64
+          set -- dist/linux-packages/zapfast-*-"$ARCH".AppImage
+          test "$#" -eq 1
+          chmod +x "$1"
+          "$1" --appimage-extract-and-run --version | grep -Ex 'zapfast [0-9]+\.[0-9]+\.[0-9]+.*'
 
   # The Linux build packaged as a Flatpak bundle: the same binary, in the
   # sandbox packaging/flatpak describes, so nothing compiles twice. Flathub
@@ -400,8 +448,8 @@ jobs:
 
   publish:
     name: GitHub release
-    needs: [release-source, build, linux-packages, flatpak, macos]
-    if: ${{ !cancelled() && needs.build.result == 'success' && needs.linux-packages.result == 'success' && needs.flatpak.result == 'success' && needs.macos.result == 'success' }}
+    needs: [release-source, build, linux-packages, linux-installation, flatpak, macos]
+    if: ${{ !cancelled() && needs.build.result == 'success' && needs.linux-packages.result == 'success' && needs.linux-installation.result == 'success' && needs.flatpak.result == 'success' && needs.macos.result == 'success' }}
     runs-on: ubuntu-latest
     environment: ${{ github.repository == 'crmne/zapfast' && 'release-signing' || '' }}
     permissions:

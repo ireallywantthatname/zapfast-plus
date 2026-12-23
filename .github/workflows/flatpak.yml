@@ -3,9 +3,19 @@ name: Flatpak
 on:
   push:
     branches: [main]
-    paths: [packaging/flatpak/**, .github/workflows/flatpak.yml, Cargo.lock, Cargo.toml]
+    paths: &flatpak-paths
+      - packaging/flatpak/**
+      - packaging/applications/*.desktop
+      - packaging/icons/zapfast.svg
+      - .github/workflows/flatpak.yml
+      - .cargo/**
+      - Cargo.lock
+      - Cargo.toml
+      - rust-toolchain.toml
+      - build.rs
   pull_request:
-    paths: [packaging/flatpak/**, .github/workflows/flatpak.yml, Cargo.lock, Cargo.toml]
+    types: [opened, synchronize, reopened, labeled]
+    paths: *flatpak-paths
   workflow_dispatch:
 
 permissions:
@@ -13,6 +23,7 @@ permissions:
 
 jobs:
   build:
+    if: github.event.action != 'labeled' || github.event.label.name == 'ci:run'
     runs-on: ubuntu-24.04
     timeout-minutes: 60
     container:
