@@ -1,5 +1,5 @@
 //! The navigation rail on the left of the chat list, as WhatsApp's desktop
-//! clients have it: Chats and Calls at the top; Starred, Archived and Locked
+//! clients have it: Chats, Calls, Status and Communities at the top; Starred, Archived and Locked
 //! chats (while there are any), Settings and our own avatar (the account
 //! switcher) at the bottom. While the chat list is hidden, the chats'
 //! avatars fill the rail between the two, so every chat is still one click
@@ -64,6 +64,8 @@ pub fn lights_overhang(ctx: &egui::Context) -> f32 {
 pub enum Destination {
     Chats,
     Calls,
+    Status,
+    Communities,
     Starred,
     Archived,
     Locked,
@@ -77,6 +79,8 @@ impl Destination {
         match self {
             Self::Chats => chats && !app.show_archived && !app.locked_folder_open(),
             Self::Calls => app.page == Page::Calls,
+            Self::Status => app.page == Page::Status,
+            Self::Communities => app.page == Page::Communities,
             Self::Starred => app.page == Page::Chats && app.show_starred,
             Self::Archived => chats && app.show_archived,
             Self::Locked => chats && app.locked_folder_open(),
@@ -119,6 +123,16 @@ impl Destination {
             Self::Calls => {
                 if app.page != Page::Calls {
                     actions.push(Action::Open(Page::Calls));
+                }
+            }
+            Self::Status => {
+                if app.page != Page::Status {
+                    actions.push(Action::Open(Page::Status));
+                }
+            }
+            Self::Communities => {
+                if app.page != Page::Communities {
+                    actions.push(Action::Open(Page::Communities));
                 }
             }
             Self::Starred => {
@@ -196,13 +210,13 @@ pub fn show(app: &mut App, ui: &mut egui::Ui, hidden: bool) {
             !app.gb.active_downloads.is_empty() || app.settings.gb.download_rules.paused;
         const GB_ICON: f32 = 18.0;
         let gb_button_height = GB_ICON + theme::ICON_BUTTON_PAD;
-        let gb_buttons = 5 + usize::from(show_downloads);
+        let gb_buttons = 4 + usize::from(show_downloads);
         let foot = bottom.len() as f32 * (PLATE + GAP)
             + gb_buttons as f32 * (gb_button_height + GAP)
             + GAP
             + AVATAR
             + GAP;
-        let minimum = 2.0 * CELL
+        let minimum = 4.0 * CELL
             + foot
             + if hidden {
                 CELL + GAP + MIN_AVATARS
@@ -219,11 +233,16 @@ pub fn show(app: &mut App, ui: &mut egui::Ui, hidden: bool) {
                 // the content keeps its minimum height and scrolls instead
                 // of leaving the bottom buttons beyond the window.
                 ui.set_height(height);
-                for destination in [Destination::Chats, Destination::Calls] {
+                for destination in [
+                    Destination::Chats,
+                    Destination::Calls,
+                    Destination::Status,
+                    Destination::Communities,
+                ] {
                     destination_button(app, ui, &palette, destination, CELL);
                 }
                 if hidden {
-                    // A cell of its own under Calls: nothing above it moves
+                    // A cell of its own under the top buttons: nothing above it moves
                     // when the list comes and goes.
                     show_list_button(app, ui, &palette);
                     ui.add_space(GAP / 2.0);
@@ -245,7 +264,7 @@ pub fn show(app: &mut App, ui: &mut egui::Ui, hidden: bool) {
                 }
                 let rest = (ui.available_height() - foot).max(0.0);
                 ui.add_space(rest);
-                // Quick GB controls: Sticker Maker, Status viewer, Ghost Mode, Privacy Blur.
+                // Quick GB controls: Sticker Maker, Ghost Mode, Privacy Blur.
                 ui.add_space(GAP);
                 ui.vertical_centered(|ui| {
                     let maker_open = matches!(app.dialog, Some(crate::model::Dialog::StickerMaker));
@@ -265,31 +284,6 @@ pub fn show(app: &mut App, ui: &mut egui::Ui, hidden: bool) {
                     .clicked()
                     {
                         app.actions.push(Action::OpenStickerMaker);
-                    }
-                    ui.add_space(GAP);
-                    let status_tip = if app.gb.statuses.is_empty() {
-                        gettext(app.locale, "Captured statuses").into_owned()
-                    } else {
-                        gettext(app.locale, "Captured statuses ({count})")
-                            .replace("{count}", &app.gb.statuses.len().to_string())
-                    };
-                    let status_color = if app.gb.statuses.iter().any(|s| !s.viewed) {
-                        palette.accent
-                    } else {
-                        palette.secondary
-                    };
-                    if theme::icon_button(
-                        ui,
-                        Icon::CircleCheck,
-                        18.0,
-                        status_color,
-                        palette.text,
-                        &status_tip,
-                    )
-                    .clicked()
-                    {
-                        app.actions
-                            .push(Action::ShowDialog(crate::model::Dialog::GbStatuses));
                     }
                     ui.add_space(GAP);
                     let ghost_on = app.settings.gb.ghost_mode;
@@ -460,6 +454,31 @@ fn destination_button(
                 super::keys::label("Ctrl+Shift+2")
             ),
         ),
+        Destination::Status => (
+            Icon::Status,
+            Stop::Status,
+            format!(
+                "{} ({})",
+                gettext(app.locale, "Status"),
+                super::keys::label("Ctrl+Shift+3")
+            ),
+        ),
+        Destination::Communities => {
+            badge = app
+                .communities
+                .iter()
+                .map(|c| app.community_unread(c))
+                .sum::<usize>() as u32;
+            (
+                Icon::Users,
+                Stop::Communities,
+                format!(
+                    "{} ({})",
+                    gettext(app.locale, "Communities"),
+                    super::keys::label("Ctrl+Shift+4")
+                ),
+            )
+        }
         Destination::Starred => (
             Icon::Star,
             Stop::Starred,
@@ -516,7 +535,10 @@ fn destination_button(
         } else if hovered {
             widgets::highlight_card(ui, palette, plate, palette.surface_hover);
         }
-        let tint = if lit && palette.amoled_edges() {
+        let tint = if (lit && palette.amoled_edges())
+            || (destination == Destination::Status
+                && app.gb.statuses.iter().any(|entry| !entry.viewed))
+        {
             palette.accent
         } else if lit || hovered {
             palette.text
@@ -562,12 +584,38 @@ mod tests {
     }
 
     #[test]
+    fn status_sits_between_calls_and_communities() {
+        let (_root, mut app) = app();
+        let ctx = egui::Context::default();
+        app.attach(&ctx);
+        app.page = Page::Status;
+        for width in [1000.0, 520.0] {
+            let input = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(width, 700.0))),
+                ..Default::default()
+            };
+            let mut output = ctx.run_ui(input, |ui| super::super::main_view(&mut app, ui, false));
+            output.textures_delta.clear();
+            let rect = |destination| ctx.read_response(destination_id(destination)).unwrap().rect;
+            let calls = rect(Destination::Calls);
+            let status = rect(Destination::Status);
+            let communities = rect(Destination::Communities);
+            assert_eq!(calls.size(), status.size());
+            assert_eq!(communities.size(), status.size());
+            assert!(calls.bottom() <= status.top() && status.bottom() <= communities.top());
+            assert_eq!(calls.center().x, status.center().x);
+        }
+    }
+
+    #[test]
     fn one_destination_is_lit_at_a_time() {
         let (_root, mut app) = app();
         let lit = |app: &App| {
             [
                 Destination::Chats,
                 Destination::Calls,
+                Destination::Status,
+                Destination::Communities,
                 Destination::Starred,
                 Destination::Archived,
                 Destination::Locked,
@@ -585,6 +633,11 @@ mod tests {
         assert_eq!(lit(&app), [Destination::Starred]);
         app.page = Page::Calls;
         assert_eq!(lit(&app), [Destination::Calls]);
+        app.page = Page::Status;
+        assert_eq!(lit(&app), [Destination::Status]);
+        assert!(Destination::Status.actions(&app).is_empty());
+        app.page = Page::Communities;
+        assert_eq!(lit(&app), [Destination::Communities]);
         app.page = Page::Wallpaper;
         assert_eq!(lit(&app), [Destination::Settings]);
     }

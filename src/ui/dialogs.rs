@@ -15,10 +15,6 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
     let Some(dialog) = app.dialog.clone() else {
         return;
     };
-    if matches!(dialog, Dialog::GbStatuses) {
-        super::gb::show_statuses_fullscreen(app, ctx);
-        return;
-    }
     let palette = app.palette;
     let frame = Frame::new()
         .fill(palette.overlay)

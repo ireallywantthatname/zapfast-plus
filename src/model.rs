@@ -126,6 +126,37 @@ pub struct Label {
     pub created_at: i64,
 }
 
+/// A subgroup linked to a WhatsApp Community.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CommunitySubgroup {
+    pub id: ChatId,
+    pub name: String,
+    pub participant_count: Option<u32>,
+    /// Whether this is the community's default Announcements group.
+    pub is_default_sub_group: bool,
+    /// Whether this is the community's General chat subgroup.
+    pub is_general_chat: bool,
+    /// Whether this subgroup is hidden from non-members.
+    pub is_hidden_group: bool,
+}
+
+/// A WhatsApp Community parent group and its linked subgroups.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CommunityInfo {
+    pub id: ChatId,
+    pub name: String,
+    pub description: Option<String>,
+    pub participant_count: Option<u32>,
+    pub subgroups: Vec<CommunitySubgroup>,
+}
+
+impl CommunityInfo {
+    /// Returns the community's default Announcements subgroup, when present.
+    pub fn announcements(&self) -> Option<&CommunitySubgroup> {
+        self.subgroups.iter().find(|sg| sg.is_default_sub_group)
+    }
+}
+
 /// Chat-list filter chosen from the chips under the search field.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum ChatFilter {
@@ -438,7 +469,7 @@ impl Chat {
 
     /// Newsletter publishing permissions are not supported by this client.
     pub fn can_send(&self) -> bool {
-        !self.read_only && !self.left && self.kind != ChatKind::Broadcast
+        !self.read_only && !self.left && !self.is_community && self.kind != ChatKind::Broadcast
     }
 
     /// A followed WhatsApp channel (newsletter).
@@ -2162,6 +2193,9 @@ pub enum Page {
     Chats,
     /// Every call of the account, newest first.
     Calls,
+    Status,
+    /// WhatsApp Communities and their linked subgroups.
+    Communities,
     Settings,
     Wallpaper,
 }
@@ -2877,8 +2911,6 @@ pub enum Dialog {
         chat: ChatId,
         member: ChatId,
     },
-    /// Status viewer with anonymous mode, anti-delete markers, and 1-click download.
-    GbStatuses,
     /// Multi-chat bulk send / broadcast dialog.
     GbBroadcast,
     /// Schedules a message to be sent later to `chat`.
@@ -3064,6 +3096,8 @@ pub enum Action {
         manual: bool,
     },
     Open(Page),
+    /// Open a specific status from a notification after switching accounts.
+    OpenStatus(String),
     /// Opens settings, or closes them when they are already showing.
     ToggleSettings,
     /// Steps back to the previously visited page, chat, or dialog, as a
@@ -3607,6 +3641,17 @@ pub enum Action {
     SetCallFilter(CallFilter),
     /// Picks the label the chat list shows; `None` shows every chat.
     SelectLabel(Option<String>),
+    /// Refreshes WhatsApp Communities and their linked subgroups from the server.
+    RefreshCommunities,
+    /// Selects a community in the Communities tab, or clears the selection.
+    SelectCommunity(Option<ChatId>),
+    /// Opens the Communities tab focused on a specific community.
+    OpenCommunity(ChatId),
+    /// Joins a subgroup inside a community.
+    JoinCommunitySubgroup {
+        community: ChatId,
+        subgroup: ChatId,
+    },
     /// Replaces the labels worn by one chat.
     SetChatLabels {
         chat: ChatId,
