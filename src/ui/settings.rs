@@ -790,7 +790,7 @@ fn sections(app: &App) -> Vec<Section> {
         let (title, description) = sound_text(locale, false);
         notifications.toggle(
             translated(locale, "Show message content in notifications"),
-            translated(locale, "When off, they say only “New message”."),
+            translated(locale, "When off, the message preview is hidden."),
             |settings| &mut settings.notification_content,
         );
         notifications.row(title, description, |ui, app| sound_control(ui, app, false));

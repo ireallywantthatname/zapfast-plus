@@ -206,13 +206,15 @@ name or description, in the interface language or in English.
 - **Desktop notifications**: for chats you are not looking at. Muted chats stay
   quiet. The bell beside each number in the account switcher turns the same
   setting off and on for that number without switching to it.
-- **Show message content in notifications**: on by default. When off, every
-  notification says only "New message" from ZapFast, without the chat, the
-  sender, the text, or a picture, as behind the app lock, and plays only the
-  message sound. Clicking one still opens the message. Applies to every
+- **Show message content in notifications**: on by default. When off, message
+  notifications show the chat name above "New message", omit the picture,
+  and use the message sound. Locking the app or hiding the sender also
+  hides the chat name. Clicking one still opens the message. Applies to every
   account.
 - **Message sound** and **Mention sound**: Pidgin's sounds, the system sound,
-  none, or an audio file. On macOS, Pidgin's sounds and the system sound play
+  none, or an audio file. On Windows, Do Not Disturb silences ZapFast's own
+  notification sounds. Windows versions that cannot report this mode use
+  the system notification sound. On macOS, Pidgin's sounds and the system sound play
   with the notification, so Do Not Disturb, Focus, and the notification
   settings for ZapFast silence them; an audio file of your own plays
   regardless.

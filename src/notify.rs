@@ -344,6 +344,8 @@ impl Notifications {
                         undo();
                     }
                 };
+                #[cfg(target_os = "windows")]
+                let sound = windows_notification_sound(sound);
                 if !played_by_notification(&sound) {
                     play_sound(sound.clone());
                 }
@@ -402,6 +404,21 @@ fn native_sound(sound: &NotificationSound) -> fastframe_notifications::Sound {
     }
 }
 
+/// Local WAV playback bypasses Windows Do Not Disturb. On older systems
+/// without NotificationMode, let the toast service decide whether to sound.
+#[cfg(target_os = "windows")]
+fn windows_notification_sound(sound: NotificationSound) -> NotificationSound {
+    use windows::UI::Notifications::{ToastNotificationManager, ToastNotificationMode};
+    if matches!(sound, NotificationSound::None | NotificationSound::System) {
+        return sound;
+    }
+    match ToastNotificationManager::GetDefault().and_then(|manager| manager.NotificationMode()) {
+        Ok(ToastNotificationMode::Unrestricted) => sound,
+        Ok(_) => NotificationSound::None,
+        Err(_) => NotificationSound::System,
+    }
+}
+
 /// Plays a notification sound on its own thread, for notifications and
 /// their preview in Settings. System sounds and silence play nothing here.
 pub fn play_sound(sound: NotificationSound) {
@@ -447,13 +464,15 @@ trait ReadSeek: std::io::Read + std::io::Seek + Send + Sync {}
 impl<T: std::io::Read + std::io::Seek + Send + Sync> ReadSeek for T {}
 
 /// The title and body of a notification while the app lock is on, or with
-/// notification content turned off, which name neither the chat nor the
-/// sender and carry none of the message. The body has a context of its own:
+/// notification content turned off. The caller supplies a visible chat title. The body has a context of its own:
 /// without one, catalogs gave it the composer placeholder's translation
 /// ("Type a message").
-pub fn locked_lines(locale: crate::i18n::Locale) -> (String, String) {
+pub fn hidden_content_lines(
+    locale: crate::i18n::Locale,
+    chat_title: Option<String>,
+) -> (String, String) {
     (
-        "ZapFast".to_owned(),
+        chat_title.unwrap_or_else(|| "ZapFast".to_owned()),
         // Translators: the body of a notification that hides who wrote and
         // what: a message has arrived.
         crate::i18n::pgettext(locale, "notification", "New message").into_owned(),
@@ -1071,7 +1090,7 @@ mod tests {
             (Locale::Turkish, "Yeni mesaj"),
             (Locale::Indonesian, "Pesan baru"),
         ] {
-            assert_eq!(locked_lines(locale).1, body, "{locale:?}");
+            assert_eq!(hidden_content_lines(locale, None).1, body, "{locale:?}");
         }
     }
 
