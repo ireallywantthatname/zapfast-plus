@@ -2722,7 +2722,9 @@ impl App {
             return;
         };
         if self.app_lock.is_locked() || !self.settings.notification_content {
-            self.notify_without_content(chat_id, chat.is_group(), &message.id, limited);
+            let chat_title = (!self.app_lock.is_locked() && !self.settings.gb.notify_hide_sender)
+                .then(|| self.chat_title(chat));
+            self.notify_without_content(chat_id, chat.is_group(), &message.id, limited, chat_title);
             return;
         }
         let (name, is_group) = (self.chat_title(chat), chat.is_group());
@@ -2783,10 +2785,8 @@ impl App {
     }
 
     /// Announces a message while the app lock is on, or with notification
-    /// content turned off: "New message" from ZapFast, without the chat, the
-    /// sender, the text or a picture, so the desktop shows nothing the lock
-    /// screen hides. A chat's own sound and the mention sound would tell who
-    /// wrote, so only the message sound plays, still silent for groups when
+    /// content turned off. Only an unlocked app may name the chat.
+    /// A chat's own sound and the mention sound would tell who wrote, so only the message sound plays, still silent for groups when
     /// group sounds are off. The click target stays inside ZapFast: it opens
     /// the message, once unlocked behind the lock.
     fn notify_without_content(
@@ -2795,9 +2795,10 @@ impl App {
         is_group: bool,
         message: &str,
         limited: bool,
+        chat_title: Option<String>,
     ) {
         self.wants_attention = true;
-        let (title, body) = crate::notify::locked_lines(self.locale);
+        let (title, body) = crate::notify::hidden_content_lines(self.locale, chat_title);
         let sound = notification_sound(&self.settings, None, is_group, false);
         let waker = self.waker.clone();
         self.notifications.show(
@@ -30578,23 +30579,44 @@ mod app_lock_tests {
     }
 
     #[test]
-    fn notifications_without_content_say_only_new_message() {
+    fn notifications_without_content_show_chat_title_when_allowed() {
         let mut app = unlocked_app();
         let message = incoming(&mut app);
         app.chats[0].notification_sound = Some(crate::settings::NotificationSound::Alert);
         app.settings.notification_content = false;
         app.maybe_notify(CHAT, &message);
         let shown = app.notifications.shown.last().unwrap().clone();
-        assert_eq!(shown.title, "ZapFast");
+        assert_eq!(shown.title, "Ada Lovelace");
         assert_eq!(shown.body, "New message");
         assert_eq!(shown.picture, None);
         assert_eq!(shown.sound, app.settings.message_sound);
 
+        app.settings.gb.notify_hide_sender = true;
+        app.maybe_notify(CHAT, &message);
+        assert_eq!(app.notifications.shown.last().unwrap().title, "ZapFast");
+
+        app.settings.gb.notify_hide_sender = false;
         app.settings.notification_content = true;
         app.maybe_notify(CHAT, &message);
         let shown = app.notifications.shown.last().unwrap();
         assert_eq!(shown.title, "Ada Lovelace");
         assert_eq!(shown.body, "the engine is ready");
+    }
+
+    #[test]
+    fn notifications_without_content_name_the_group() {
+        let mut app = unlocked_app();
+        let mut message = incoming(&mut app);
+        let group = "42@g.us";
+        let mut chat = Chat::new(group.into(), "Project Team".into());
+        chat.unread = 1;
+        app.chats.push(chat);
+        message.chat = group.into();
+        app.settings.notification_content = false;
+        app.maybe_notify(group, &message);
+        let shown = app.notifications.shown.last().unwrap();
+        assert_eq!(shown.title, "Project Team");
+        assert_eq!(shown.body, "New message");
     }
 
     #[test]

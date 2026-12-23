@@ -505,7 +505,7 @@ pub struct Settings {
     /// Desktop notifications while away from the chat.
     pub notifications: bool,
     /// Notifications name the chat and sender and show the message. Off,
-    /// every one says only "New message", as behind the app lock.
+    /// message bodies say only "New message".
     pub notification_content: bool,
     /// Sound for new messages, in one-to-one chats and groups alike.
     pub message_sound: NotificationSound,
