@@ -2282,6 +2282,38 @@ mod tests {
     }
 
     #[test]
+    fn screen_privacy_options_preserve_defaults_and_individual_choices() {
+        let legacy: GbSettings = serde_json::from_str(r#"{"privacy_blur_mode":true}"#).unwrap();
+        assert!(
+            legacy.privacy_blur_names
+                && legacy.privacy_blur_avatars
+                && legacy.privacy_blur_previews
+        );
+        for names in [false, true] {
+            for avatars in [false, true] {
+                for previews in [false, true] {
+                    let settings = GbSettings {
+                        privacy_blur_names: names,
+                        privacy_blur_avatars: avatars,
+                        privacy_blur_previews: previews,
+                        ..GbSettings::default()
+                    };
+                    let saved = serde_json::to_string(&settings).unwrap();
+                    let loaded: GbSettings = serde_json::from_str(&saved).unwrap();
+                    assert_eq!(
+                        (
+                            loaded.privacy_blur_names,
+                            loaded.privacy_blur_avatars,
+                            loaded.privacy_blur_previews
+                        ),
+                        (names, avatars, previews)
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
     fn view_once_legacy_business_json_migrates_to_business_profile() {
         let legacy: GbSettings = serde_json::from_str(
             r#"{"view_once_android_pairing": true, "view_once_android_business": true}"#,

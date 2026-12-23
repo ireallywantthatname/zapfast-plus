@@ -4,6 +4,13 @@ description: Settings and paths for the archive, configuration, caches, and logs
 nav_order: 0
 ---
 
+## Screen privacy mode
+
+Press **Ctrl+Shift+B** to toggle screen privacy mode. By default it hides
+names, avatars, and message previews until you hover over a chat. To hide
+only previews, turn off **Hide contact and group names** and **Hide contact
+and group avatars** in Settings and leave **Hide message previews** on.
+
 ## File locations
 
 ZapFast follows each platform's conventions. Each linked number has its own
