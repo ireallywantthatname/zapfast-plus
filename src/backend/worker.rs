@@ -1335,6 +1335,7 @@ pub async fn run(
         call: None,
         phone_only_calls: Vec::new(),
         call_devices: crate::calls::DeviceList::default(),
+        call_audio: Default::default(),
         wa_sender,
         me_pn: None,
         me_lid: None,
@@ -2367,6 +2368,7 @@ struct Worker {
     /// The devices the call screen was last handed, kept so a device that goes away can be named
     /// by the description the user saw in the picker rather than by its node name.
     call_devices: crate::calls::DeviceList,
+    call_audio: crate::settings::CallAudioSettings,
 }
 
 /// A queued forward: where it goes, the protobuf, and its disappearing timer.
@@ -8984,8 +8986,14 @@ impl Worker {
             Command::SetCallMicrophone(device) => self.set_call_microphone(device),
             Command::SetCallSpeaker(device) => self.set_call_speaker(device),
             Command::SetCallCameraDevice(device) => self.set_call_camera_device(device).await,
-            Command::RefreshCallDevices => {
-                self.emit_call_devices().await;
+            Command::SetCallAudio(audio) => self.call_audio = audio,
+            Command::RefreshCallAudio => {
+                if let Ok(mut devices) =
+                    tokio::task::spawn_blocking(crate::calls::audio_device_list).await
+                {
+                    devices.cameras.clone_from(&self.call_devices.cameras);
+                    self.publish_call_devices(devices);
+                }
             }
             Command::LoadCallLog => self.emit_call_log(),
             Command::RefreshPoll { chat, message } => self.refresh_poll(chat, message),
@@ -25848,6 +25856,7 @@ mod receipt_tests {
             call: None,
             phone_only_calls: Vec::new(),
             call_devices: crate::calls::DeviceList::default(),
+            call_audio: Default::default(),
             wa_sender,
             me_pn: Some(ME.to_owned()),
             me_lid: None,

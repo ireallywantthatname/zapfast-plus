@@ -737,6 +737,46 @@ fn sections(app: &App) -> Vec<Section> {
         },
     );
 
+    let mut calls = Section::new(translated(locale, "Calls"));
+    calls.row(
+        translated(locale, "Microphone"),
+        translated(locale, "Input for voice and video calls"),
+        |ui, app| {
+            let mut audio = app.settings.call_audio.clone();
+            if audio_picker(
+                ui,
+                app.locale,
+                "settings-mic",
+                &app.call_devices.microphones,
+                &mut audio.microphone,
+            ) {
+                app.actions.push(Action::SetCallAudio(audio));
+            }
+        },
+    );
+    calls.row(
+        translated(locale, "Speaker"),
+        translated(locale, "Output for voice and video calls"),
+        |ui, app| {
+            let mut audio = app.settings.call_audio.clone();
+            if audio_picker(
+                ui,
+                app.locale,
+                "settings-speaker",
+                &app.call_devices.speakers,
+                &mut audio.speaker,
+            ) {
+                app.actions.push(Action::SetCallAudio(audio));
+            }
+        },
+    );
+    calls.block(vec![translated(locale, "Refresh devices")], |ui, app| {
+        let label = crate::i18n::gettext(app.locale, "Refresh devices");
+        if theme::soft_button(ui, &app.palette, None, &label, true).clicked() {
+            app.actions.push(Action::RefreshCallAudio);
+        }
+    });
+
     let mut notifications = Section::new(translated(locale, "Notifications"));
     notifications.account_toggle(
         translated(locale, "Desktop notifications"),
@@ -1134,6 +1174,7 @@ fn sections(app: &App) -> Vec<Section> {
         support,
         appearance,
         chats,
+        calls,
         notifications,
         privacy,
         system,
@@ -1143,6 +1184,40 @@ fn sections(app: &App) -> Vec<Section> {
     super::gb::append_sections(app, &mut all);
     all.push(about_section);
     all
+}
+
+fn audio_picker(
+    ui: &mut egui::Ui,
+    locale: Locale,
+    salt: &str,
+    devices: &[crate::calls::AudioDevice],
+    selected: &mut Option<String>,
+) -> bool {
+    let default = crate::i18n::gettext(locale, "System default");
+    let unavailable = crate::i18n::gettext(locale, "Unavailable");
+    let label = match selected.as_deref() {
+        None => default.as_ref(),
+        Some(id) => devices
+            .iter()
+            .find(|device| device.id == id)
+            .map_or(unavailable.as_ref(), |device| device.label.as_str()),
+    };
+    let mut changed = false;
+    egui::ComboBox::from_id_salt(salt)
+        .width(ui.available_width().clamp(80.0, 232.0))
+        .truncate()
+        .selected_text(label)
+        .show_ui(ui, |ui| {
+            changed |= ui
+                .selectable_value(selected, None, default.as_ref())
+                .changed();
+            for device in devices {
+                changed |= ui
+                    .selectable_value(selected, Some(device.id.clone()), device.label.as_str())
+                    .changed();
+            }
+        });
+    changed
 }
 
 fn kofi_button(ui: &mut egui::Ui, app: &mut App) {

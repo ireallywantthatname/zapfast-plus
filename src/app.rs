@@ -1547,6 +1547,9 @@ impl App {
             account
                 .backend
                 .send(Command::SetDownloadFolder(folder.clone()));
+            account
+                .backend
+                .send(Command::SetCallAudio(app.settings.call_audio.clone()));
             account.backend.send(Command::SetKeepChatsArchived(
                 app.settings.keep_chats_archived,
             ));
@@ -2216,6 +2219,9 @@ impl App {
         account.backend.send(Command::SetDownloadFolder(
             self.settings.download_folder.clone(),
         ));
+        account
+            .backend
+            .send(Command::SetCallAudio(self.settings.call_audio.clone()));
         account.backend.send(Command::SetKeepChatsArchived(
             self.settings.keep_chats_archived,
         ));
@@ -8464,6 +8470,7 @@ impl App {
                 // The cache grows with every download: measure it again
                 // whenever Settings opens.
                 if page == Page::Settings && self.page != Page::Settings {
+                    self.backend.send(Command::RefreshCallAudio);
                     self.storage_token += 1;
                     let token = self.storage_token;
                     self.backend.send(Command::LoadStorageStats { token });
@@ -11785,6 +11792,9 @@ impl App {
                 self.mention_start = None;
             }
             Action::FocusSettingsSearch => {
+                if self.page != Page::Settings {
+                    self.backend.send(Command::RefreshCallAudio);
+                }
                 self.page = Page::Settings;
                 self.focus_settings_search = true;
             }
@@ -12324,6 +12334,16 @@ impl App {
             Action::SetDisappearingTimer { chat, seconds } => {
                 self.backend
                     .send(Command::SetDisappearingTimer { chat, seconds });
+            }
+            Action::RefreshCallAudio => {
+                self.backend.send(Command::RefreshCallAudio);
+            }
+            Action::SetCallAudio(audio) => {
+                self.settings.call_audio = audio.clone();
+                self.mark_settings_dirty();
+                for account in &self.accounts {
+                    account.backend.send(Command::SetCallAudio(audio.clone()));
+                }
             }
             Action::SetDownloadFolder(folder) => {
                 self.settings.download_folder = folder.clone();
@@ -18172,6 +18192,17 @@ mod tests {
         let directory = tempfile::tempdir().unwrap();
         let (mut app, mut commands) = two_accounts(directory.path());
         let ctx = egui::Context::default();
+        let audio = crate::settings::CallAudioSettings {
+            microphone: Some("usb-input".into()),
+            speaker: Some("usb-output".into()),
+        };
+        app.apply(Action::SetCallAudio(audio.clone()), &ctx);
+        assert_eq!(app.settings.call_audio, audio);
+        assert!(
+            std::iter::from_fn(|| commands.try_recv().ok()).any(|command| matches!(
+                command, Command::SetCallAudio(ref selected) if selected == &audio
+            ))
+        );
         let folder = directory.path().join("Downloads");
         app.apply(Action::SetDownloadFolder(Some(folder.clone())), &ctx);
         assert!(

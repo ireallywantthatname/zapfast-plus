@@ -161,7 +161,8 @@ pub fn handle(app: &mut App, ctx: &egui::Context) {
     });
     drop_shortcut_text(ctx);
     // Escape cancels the topmost state. Menus handle Escape themselves.
-    let menu_open = egui::Popup::is_any_open(ctx);
+    let menu_open =
+        egui::Popup::is_any_open(ctx) || (app.call_devices_open && !app.call_surface_hidden);
     let search_focused = ctx.memory(|memory| memory.has_focus(egui::Id::new("chat-search")));
     if app.chat_view()
         && app.selection.as_ref().is_some_and(|(chat, selected)| {

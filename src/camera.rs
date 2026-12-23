@@ -59,6 +59,15 @@ pub fn cameras() -> Vec<(String, String)> {
     cameras
 }
 
+// Media Foundation can advertise 1 fps for a camera delivering many more.
+// A low estimate gives each frame too many bits and sends keyframes too often.
+fn initial_fps(reported: u32) -> u32 {
+    match reported {
+        0..=4 => 30,
+        rate => rate,
+    }
+}
+
 /// One open camera, delivering YUV 4:2:0 frames of [`Source::size`].
 pub struct Source {
     camera: backend::Camera,
@@ -101,13 +110,9 @@ impl Source {
         self.size
     }
 
-    /// The camera's own frame rate, as the driver granted it. A camera that would not say is
-    /// taken to deliver 30 frames a second.
+    /// Initial estimate, until the call has measured actual capture times.
     pub fn fps(&self) -> u32 {
-        match self.camera.mode().fps {
-            0 => 30,
-            fps => fps,
-        }
+        initial_fps(self.camera.mode().fps)
     }
 
     /// Waits for the next frame and writes it into `out` as YUV 4:2:0 of `size`: the Y plane,
@@ -817,6 +822,16 @@ mod backend {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn initial_camera_rate_rejects_implausible_driver_values() {
+        for reported in [0, 1, 4] {
+            assert_eq!(initial_fps(reported), 30);
+        }
+        for reported in [5, 15, 25, 60] {
+            assert_eq!(initial_fps(reported), reported);
+        }
+    }
 
     #[test]
     fn yu12_keeps_luma_and_separate_chroma_planes() {

@@ -288,8 +288,9 @@ protocol. These notes are for coding agents and new contributors.
   A group's voice call cannot gain video. Call
   updates are withheld during privacy recovery like other private content,
   and a locked chat's call shows only "Locked chat" until its folder opens.
-  Calls open the system default devices; the call screen's pickers apply to
-  the running call only and are not saved. Video: `src/camera.rs` reads
+  Calls use the microphone and speaker saved in Settings → Calls across all
+  accounts, following system defaults when unset. The call screen's pickers
+  apply to the running call only. Video: `src/camera.rs` reads
   cameras through linuxvideo on Linux (pure Rust, no build-time bindings) and
   nokhwa on macOS and Windows, converts every layout to YUV 4:2:0, and the
   call's capture thread encodes it with openh264 (Constrained Baseline, 720p

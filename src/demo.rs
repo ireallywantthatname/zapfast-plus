@@ -4395,6 +4395,7 @@ fn call_bubbles_sample(app: &mut App) {
 }
 
 pub fn call_sample(app: &mut App, incoming: bool, video: bool) {
+    app.call_devices_open = false;
     let chat = SAMPLES[0].id;
     app.call = Some(CallUpdate {
         generation: 1,
@@ -10721,7 +10722,7 @@ mod tests {
     }
 
     /// Presses and releases the primary button at `pos`.
-    fn press_at(app: &mut App, ctx: &egui::Context, pos: egui::Pos2) {
+    pub(super) fn press_at(app: &mut App, ctx: &egui::Context, pos: egui::Pos2) {
         // Twice: the tooltip of the control the pointer left goes first.
         frame_with(app, ctx, vec![egui::Event::PointerMoved(pos)]);
         frame_with(app, ctx, Vec::new());
@@ -25479,6 +25480,26 @@ mod call_surface_tests {
     }
 
     #[test]
+    fn call_devices_open_only_from_more_and_escape_keeps_the_call_visible() {
+        for page in ["call-video", "call-active", "call-video-incoming"] {
+            let mut screen = app();
+            apply_flags(&mut screen, Some(page));
+            let ctx = egui::Context::default();
+            screen.attach(&ctx);
+            super::tests::render(&mut screen, &ctx);
+            assert!(!screen.call_devices_open);
+            let more = crate::ui::focus::named_button(&ctx, "Devices").unwrap();
+            let pos = ctx.read_response(more).unwrap().rect.center();
+            assert!(pos.x < 100.0 && pos.y > 680.0, "{page}: {pos:?}");
+            super::tests::press_at(&mut screen, &ctx, pos);
+            assert!(screen.call_devices_open, "{page}");
+            frame_with(&mut screen, &ctx, vec![key(egui::Key::Escape)]);
+            assert!(!screen.call_devices_open);
+            assert!(!screen.call_surface_hidden);
+        }
+    }
+
+    #[test]
     fn the_call_screen_labels_every_control_it_offers() {
         let (mut running, ctx) = on_a_call();
         ctx.enable_accesskit();
@@ -25510,7 +25531,7 @@ mod call_surface_tests {
         ctx.enable_accesskit();
         ringing.attach(&ctx);
         let incoming = labels(&mut ringing, &ctx);
-        for expected in ["Accept", "Decline"] {
+        for expected in ["Accept", "Decline", "Devices"] {
             assert!(
                 incoming.contains(&expected.to_owned()),
                 "missing accessible label: {expected}"
@@ -25524,6 +25545,75 @@ mod call_surface_tests {
 mod call_preview_tests {
     use super::tests::app;
     use super::*;
+
+    #[test]
+    fn video_call_paints_self_above_peer_and_keeps_controls_clear() {
+        let mut screen = app();
+        call_sample(&mut screen, false, true);
+        let ctx = egui::Context::default();
+        screen.attach(&ctx);
+        for (size, open) in [
+            (egui::vec2(960.0, 1068.0), true),
+            (egui::vec2(390.0, 520.0), true),
+            (egui::vec2(390.0, 520.0), false),
+        ] {
+            screen.call_devices_open = open;
+            let window = egui::Rect::from_min_size(egui::Pos2::ZERO, size);
+            let mut frame = |events| {
+                ctx.run_ui(
+                    egui::RawInput {
+                        screen_rect: Some(window),
+                        events,
+                        ..Default::default()
+                    },
+                    |ui| crate::ui::call::show(&mut screen, ui.ctx()),
+                )
+            };
+            for _ in 0..3 {
+                frame(Vec::new()).textures_delta.clear();
+            }
+            // Clicking the foreground call surface must not bury the self-view.
+            let click = |pressed| egui::Event::PointerButton {
+                pos: window.center(),
+                button: egui::PointerButton::Primary,
+                pressed,
+                modifiers: egui::Modifiers::NONE,
+            };
+            frame(vec![
+                egui::Event::PointerMoved(window.center()),
+                click(true),
+            ])
+            .textures_delta
+            .clear();
+            let output = frame(vec![click(false)]);
+            let shapes = ctx.tessellate(output.shapes, output.pixels_per_point);
+            let image = |texture| {
+                shapes
+                    .iter()
+                    .enumerate()
+                    .find_map(|(index, shape)| {
+                        if let egui::epaint::Primitive::Mesh(mesh) = &shape.primitive
+                            && mesh.texture_id == texture
+                        {
+                            Some((index, mesh.calc_bounds().intersect(shape.clip_rect)))
+                        } else {
+                            None
+                        }
+                    })
+                    .expect("a video texture was painted")
+            };
+            let (peer, remote) = image(screen.call_remote_texture.as_ref().unwrap().texture.id());
+            let (me, local) = image(screen.call_local_texture.as_ref().unwrap().texture.id());
+            assert!(me > peer, "the call surface covers the local preview");
+            assert!(local.is_positive() && window.contains_rect(local));
+            for rect in [local, remote] {
+                assert!(
+                    rect.bottom() <= size.y - 56.0,
+                    "video overlaps controls: {rect:?}"
+                );
+            }
+        }
+    }
 
     #[test]
     fn the_call_previews_hand_the_surface_a_live_call() {
