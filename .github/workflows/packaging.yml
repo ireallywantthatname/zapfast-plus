@@ -14,7 +14,6 @@ on:
       - .github/scripts/ci-changes.sh
       - .github/scripts/test-ci-changes.sh
   pull_request:
-    types: [opened, synchronize, reopened, labeled]
     paths: *packaging-paths
   workflow_dispatch:
     inputs:
@@ -47,10 +46,14 @@ on:
 permissions:
   contents: read
 
+concurrency:
+  group: packaging-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 jobs:
   changes:
     name: Select packaging checks
-    if: github.event_name == 'pull_request' && (github.event.action != 'labeled' || github.event.label.name == 'ci:run')
+    if: github.event_name == 'pull_request'
     runs-on: ubuntu-latest
     timeout-minutes: 5
     outputs:
