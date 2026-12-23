@@ -4,8 +4,8 @@ name: CI
 # by every repository, and a full matrix per push to a pull request kept
 # them all busy for hours (2026-10-26). macOS, Windows, Debian 12 and the
 # other Nix systems run on main, so a platform break shows there before a
-# release tag. Changes to documentation alone skip the build entirely; the
-# required `policy` check lives in policy.yml so it still reports on them.
+# release tag. On PRs, select checks from the complete diff. The policy
+# workflow still runs on documentation changes.
 on:
   push:
     branches: [main]
@@ -13,9 +13,7 @@ on:
       - docs/**
       - '**.md'
   pull_request:
-    paths-ignore:
-      - docs/**
-      - '**.md'
+    types: [opened, synchronize, reopened, labeled]
   merge_group:
   workflow_dispatch:
 
@@ -23,15 +21,42 @@ permissions:
   contents: read
 
 concurrency:
-  group: ci-${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  group: ci-${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}-${{ github.event.label.name || 'changes' }}
   cancel-in-progress: true
 
 env:
   CARGO_TERM_COLOR: always
 
 jobs:
+  changes:
+    name: Select PR checks
+    if: github.event_name == 'pull_request' && (github.event.action != 'labeled' || github.event.label.name == 'ci:run')
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      audit: ${{ steps.select.outputs.audit }}
+      rust: ${{ steps.select.outputs.rust }}
+      nix: ${{ steps.select.outputs.nix }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 2
+          persist-credentials: false
+      - name: Test check selection rules
+        run: bash .github/scripts/test-ci-changes.sh
+      - name: Select checks
+        id: select
+        shell: bash
+        # Checkout uses the PR merge commit. Its first parent is the base
+        # it was merged into. Renames must match rules for both paths.
+        run: |
+          git diff --no-renames --name-only -z HEAD^1 HEAD -- |
+            bash .github/scripts/ci-changes.sh >> "$GITHUB_OUTPUT"
+
   audit:
     name: Dependency advisories
+    needs: changes
+    if: ${{ !cancelled() && (github.event_name != 'pull_request' || needs.changes.outputs.audit == 'true') }}
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
@@ -44,6 +69,8 @@ jobs:
 
   quality:
     name: quality
+    needs: changes
+    if: ${{ !cancelled() && (github.event_name != 'pull_request' || needs.changes.outputs.rust == 'true') }}
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
@@ -74,6 +101,8 @@ jobs:
 
   test:
     name: test (${{ matrix.os }})
+    needs: changes
+    if: ${{ !cancelled() && (github.event_name != 'pull_request' || needs.changes.outputs.rust == 'true') }}
     runs-on: ${{ matrix.os }}
     # A cold Windows build passed both suites in 59 minutes, then timed out
     # saving mbx's cache. Leave enough time for that cache to reach later runs.
@@ -164,6 +193,8 @@ jobs:
 
   nix:
     name: Nix package (${{ matrix.system }})
+    needs: changes
+    if: ${{ !cancelled() && (github.event_name != 'pull_request' || needs.changes.outputs.nix == 'true') }}
     runs-on: ${{ matrix.os }}
     # Uncached, aarch64-darwin takes about 53 minutes, Linux about 22.
     timeout-minutes: 90
