@@ -258,7 +258,7 @@ fn privacy_section(app: &App) -> Section {
     // #8 Modo privacidade de tela (blur)
     s.row(
         gettext(locale, "Screen privacy mode").into_owned(),
-        gettext(locale, "Hides names, avatars, and previews in the chat list, revealing them only on hover (Ctrl+Shift+B).").into_owned(),
+        gettext(locale, "Hides the selected details in the chat list, revealing them only on hover (Ctrl+Shift+B).").into_owned(),
         |ui, app| {
             let mut on = app.settings.gb.privacy_blur_mode;
             let resp = widgets::switch(ui, &app.palette, &mut on);
@@ -266,6 +266,45 @@ fn privacy_section(app: &App) -> Section {
             if resp.changed() {
                 app.actions.push(Action::GbTogglePrivacyBlur);
             }
+        },
+    );
+
+    s.row(
+        gettext(locale, "Hide contact and group names").into_owned(),
+        gettext(locale, "Reveal chat names when hovering over a chat.").into_owned(),
+        |ui, app| {
+            gb_switch(
+                ui,
+                app,
+                |g| g.privacy_blur_names,
+                |g, v| g.privacy_blur_names = v,
+            );
+        },
+    );
+
+    s.row(
+        gettext(locale, "Hide contact and group avatars").into_owned(),
+        gettext(locale, "Reveal profile pictures when hovering over a chat.").into_owned(),
+        |ui, app| {
+            gb_switch(
+                ui,
+                app,
+                |g| g.privacy_blur_avatars,
+                |g, v| g.privacy_blur_avatars = v,
+            );
+        },
+    );
+
+    s.row(
+        gettext(locale, "Hide message previews").into_owned(),
+        gettext(locale, "Reveal message previews when hovering over a chat.").into_owned(),
+        |ui, app| {
+            gb_switch(
+                ui,
+                app,
+                |g| g.privacy_blur_previews,
+                |g, v| g.privacy_blur_previews = v,
+            );
         },
     );
 
