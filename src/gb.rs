@@ -908,6 +908,9 @@ pub struct GbSettings {
     pub anonymous_status_view: bool,
     /// 8. Privacy blur mode: hide chat names, avatars, and previews until hovered.
     pub privacy_blur_mode: bool,
+    pub privacy_blur_names: bool,
+    pub privacy_blur_avatars: bool,
+    pub privacy_blur_previews: bool,
     /// 8b. Also obscure open conversation bubbles while privacy blur is active.
     pub privacy_blur_messages: bool,
     /// View-Once preservation: decrypt and store incoming view-once media locally when media keys arrive.
@@ -1038,6 +1041,9 @@ impl Default for GbSettings {
             anti_delete_status: true,
             anonymous_status_view: true,
             privacy_blur_mode: false,
+            privacy_blur_names: true,
+            privacy_blur_avatars: true,
+            privacy_blur_previews: true,
             privacy_blur_messages: false,
             preserve_view_once: true,
             view_once_reveal_on_click: true,
@@ -2273,6 +2279,38 @@ mod tests {
             parsed.effective_view_once_pairing_profile(),
             ViewOncePairingProfile::Business
         );
+    }
+
+    #[test]
+    fn screen_privacy_options_preserve_defaults_and_individual_choices() {
+        let legacy: GbSettings = serde_json::from_str(r#"{"privacy_blur_mode":true}"#).unwrap();
+        assert!(
+            legacy.privacy_blur_names
+                && legacy.privacy_blur_avatars
+                && legacy.privacy_blur_previews
+        );
+        for names in [false, true] {
+            for avatars in [false, true] {
+                for previews in [false, true] {
+                    let settings = GbSettings {
+                        privacy_blur_names: names,
+                        privacy_blur_avatars: avatars,
+                        privacy_blur_previews: previews,
+                        ..GbSettings::default()
+                    };
+                    let saved = serde_json::to_string(&settings).unwrap();
+                    let loaded: GbSettings = serde_json::from_str(&saved).unwrap();
+                    assert_eq!(
+                        (
+                            loaded.privacy_blur_names,
+                            loaded.privacy_blur_avatars,
+                            loaded.privacy_blur_previews
+                        ),
+                        (names, avatars, previews)
+                    );
+                }
+            }
+        }
     }
 
     #[test]

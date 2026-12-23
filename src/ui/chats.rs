@@ -1685,7 +1685,7 @@ fn row(app: &mut App, ui: &mut egui::Ui, chat: &Chat) -> egui::Response {
         let blur_row = app.settings.gb.privacy_blur_mode && !response.hovered();
         let avatar_rect =
             Rect::from_center_size(pos2(rect.left() + 38.0, rect.center().y), Vec2::splat(48.0));
-        if blur_row {
+        if blur_row && app.settings.gb.privacy_blur_avatars {
             ui.painter()
                 .circle_filled(avatar_rect.center(), 24.0, palette.surface_active);
             theme::paint_icon(
@@ -1735,7 +1735,9 @@ fn row(app: &mut App, ui: &mut egui::Ui, chat: &Chat) -> egui::Response {
         let mut name_right = right - stamp_galley.size().x - 8.0;
         // A community's chat says which community, or Announcements, on a
         // small badge at the name line's end, so the row keeps its height.
-        if !blur_row && let Some((badge, color)) = super::communities::chat_badge(app, chat) {
+        if !(blur_row && app.settings.gb.privacy_blur_names)
+            && let Some((badge, color)) = super::communities::chat_badge(app, chat)
+        {
             let line_height = ui
                 .painter()
                 .layout_no_wrap("A".to_owned(), theme::medium(14.5), palette.text)
@@ -1761,7 +1763,7 @@ fn row(app: &mut App, ui: &mut egui::Ui, chat: &Chat) -> egui::Response {
         } else {
             theme::medium(14.5)
         };
-        let shown_title: &str = if blur_row {
+        let shown_title: &str = if blur_row && app.settings.gb.privacy_blur_names {
             "••••••••"
         } else {
             &title
@@ -1809,7 +1811,7 @@ fn row(app: &mut App, ui: &mut egui::Ui, chat: &Chat) -> egui::Response {
         } else {
             palette.dim
         };
-        let preview = if blur_row {
+        let preview = if blur_row && app.settings.gb.privacy_blur_previews {
             widgets::line(
                 ui,
                 "••••••••••••",
