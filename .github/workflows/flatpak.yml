@@ -14,16 +14,18 @@ on:
       - rust-toolchain.toml
       - build.rs
   pull_request:
-    types: [opened, synchronize, reopened, labeled]
     paths: *flatpak-paths
   workflow_dispatch:
 
 permissions:
   contents: read
 
+concurrency:
+  group: flatpak-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 jobs:
   build:
-    if: github.event.action != 'labeled' || github.event.label.name == 'ci:run'
     runs-on: ubuntu-24.04
     timeout-minutes: 60
     container:

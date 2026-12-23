@@ -13,7 +13,6 @@ on:
       - docs/**
       - '**.md'
   pull_request:
-    types: [opened, synchronize, reopened, labeled]
   merge_group:
   workflow_dispatch:
 
@@ -21,7 +20,7 @@ permissions:
   contents: read
 
 concurrency:
-  group: ci-${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}-${{ github.event.label.name || 'changes' }}
+  group: ci-${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}-changes
   cancel-in-progress: true
 
 env:
@@ -30,7 +29,7 @@ env:
 jobs:
   changes:
     name: Select PR checks
-    if: github.event_name == 'pull_request' && (github.event.action != 'labeled' || github.event.label.name == 'ci:run')
+    if: github.event_name == 'pull_request'
     runs-on: ubuntu-latest
     timeout-minutes: 5
     outputs:
