@@ -151,7 +151,7 @@ cargo run --features demo -- --demo
 - **[Lucas Apolinário](https://github.com/lucasapolinarioo)**: ZapFast Plus maintainer
 <!-- FORK-CONTRIBUTORS:START -->
 - **[9M2PJU](https://github.com/9M2PJU)**: Arch Linux AUR packaging (`zapfast-plus`, `zapfast-plus-bin`, `zapfast-plus-git`, [PR #1](https://github.com/lucasapolinarioo/zapfast-plus/pull/1))
-- **[roubilibo](https://github.com/roubilibo)**: [PR #4](https://github.com/lucasapolinarioo/zapfast-plus/pull/4), [PR #10](https://github.com/lucasapolinarioo/zapfast-plus/pull/10), [PR #31](https://github.com/lucasapolinarioo/zapfast-plus/pull/31), [PR #32](https://github.com/lucasapolinarioo/zapfast-plus/pull/32)
+- **[roubilibo](https://github.com/roubilibo)**: [PR #4](https://github.com/lucasapolinarioo/zapfast-plus/pull/4), [PR #10](https://github.com/lucasapolinarioo/zapfast-plus/pull/10), [PR #31](https://github.com/lucasapolinarioo/zapfast-plus/pull/31), [PR #32](https://github.com/lucasapolinarioo/zapfast-plus/pull/32), [PR #33](https://github.com/lucasapolinarioo/zapfast-plus/pull/33), [PR #35](https://github.com/lucasapolinarioo/zapfast-plus/pull/35)
 - **[JF-C0des](https://github.com/JF-C0des)**: [PR #5](https://github.com/lucasapolinarioo/zapfast-plus/pull/5)
 - **[matheus-mr](https://github.com/matheus-mr)**: [PR #23](https://github.com/lucasapolinarioo/zapfast-plus/pull/23)
 <!-- FORK-CONTRIBUTORS:END -->
