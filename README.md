@@ -154,6 +154,7 @@ cargo run --features demo -- --demo
 - **[roubilibo](https://github.com/roubilibo)**: [PR #4](https://github.com/lucasapolinarioo/zapfast-plus/pull/4), [PR #10](https://github.com/lucasapolinarioo/zapfast-plus/pull/10), [PR #31](https://github.com/lucasapolinarioo/zapfast-plus/pull/31), [PR #32](https://github.com/lucasapolinarioo/zapfast-plus/pull/32), [PR #33](https://github.com/lucasapolinarioo/zapfast-plus/pull/33), [PR #35](https://github.com/lucasapolinarioo/zapfast-plus/pull/35)
 - **[JF-C0des](https://github.com/JF-C0des)**: [PR #5](https://github.com/lucasapolinarioo/zapfast-plus/pull/5)
 - **[matheus-mr](https://github.com/matheus-mr)**: [PR #23](https://github.com/lucasapolinarioo/zapfast-plus/pull/23)
+- **[ireallywantthatname](https://github.com/ireallywantthatname)**: [PR #36](https://github.com/lucasapolinarioo/zapfast-plus/pull/36)
 <!-- FORK-CONTRIBUTORS:END -->
 - **[Carmine Paolino](https://paolino.me)** and all upstream [crmne/zapfast](https://github.com/crmne/zapfast) contributors
 
@@ -171,4 +172,5 @@ Licensed under the [MIT License](LICENSE). Notification sounds in `assets/sounds
 <a href="https://github.com/lucasapolinarioo/zapfast-plus/pulls?q=is:pr%20is:merged%20author:roubilibo" title="@roubilibo"><img src=".github/contributors/roubilibo.svg" width="64" height="64" alt="@roubilibo" /></a>
 <a href="https://github.com/lucasapolinarioo/zapfast-plus/pulls?q=is:pr%20is:merged%20author:JF-C0des" title="@JF-C0des"><img src=".github/contributors/JF-C0des.svg" width="64" height="64" alt="@JF-C0des" /></a>
 <a href="https://github.com/lucasapolinarioo/zapfast-plus/pulls?q=is:pr%20is:merged%20author:matheus-mr" title="@matheus-mr"><img src=".github/contributors/matheus-mr.svg" width="64" height="64" alt="@matheus-mr" /></a>
+<a href="https://github.com/lucasapolinarioo/zapfast-plus/pulls?q=is:pr%20is:merged%20author:ireallywantthatname" title="@ireallywantthatname"><img src=".github/contributors/ireallywantthatname.svg" width="64" height="64" alt="@ireallywantthatname" /></a>
 <!-- FORK-CONTRIBUTORS-WIDGET:END -->
