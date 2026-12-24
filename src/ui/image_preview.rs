@@ -254,13 +254,14 @@ fn header(
     // offers Save as for it, as the message menu does, instead of fetching it
     // again and leaving the viewer.
     let saved = item.and_then(|item| item.path.clone());
-    let has_message = item.is_some();
     let is_view_once = item.is_some_and(|item| item.view_once)
         || app
             .conversations
             .get(chat)
             .and_then(|conversation| conversation.message(&message))
             .is_some_and(|row| row.content.is_view_once_media());
+    let is_strict_view_once = app.is_strict_view_once_message(chat, &message);
+    let has_message = item.is_some() || is_strict_view_once;
     // A motion photo's clip, when the photo on screen has one.
     let motion = app
         .conversations
@@ -290,7 +291,7 @@ fn header(
             {
                 actions.push(Action::CloseImagePreview);
             }
-            if let Some(path) = preview.path() {
+            if !is_strict_view_once && let Some(path) = preview.path() {
                 if theme::icon_button(
                     ui,
                     Icon::ExternalLink,
@@ -383,6 +384,7 @@ fn header(
             // it is. A standalone photo (such as a profile picture) still offers
             // Save as… so it can be downloaded directly from the viewer.
             if !has_message
+                && !is_strict_view_once
                 && let Some(path) = preview
                     .path()
                     .filter(|path| path.is_file())
@@ -442,15 +444,16 @@ fn header(
                         from_list: false,
                     });
                 }
-                if theme::icon_button(
-                    ui,
-                    Icon::Forward,
-                    18.0,
-                    palette.secondary,
-                    palette.text,
-                    crate::i18n::gettext(app.locale, "Forward").as_ref(),
-                )
-                .clicked()
+                if !is_strict_view_once
+                    && theme::icon_button(
+                        ui,
+                        Icon::Forward,
+                        18.0,
+                        palette.secondary,
+                        palette.text,
+                        crate::i18n::gettext(app.locale, "Forward").as_ref(),
+                    )
+                    .clicked()
                 {
                     actions.push(Action::CloseImagePreview);
                     actions.push(Action::ShowDialog(Dialog::Forward {
@@ -458,49 +461,47 @@ fn header(
                         messages: vec![message.clone()],
                     }));
                 }
-                match saved {
-                    // Already on the computer: hand it to the save dialog, the
-                    // way the message menu does.
-                    Some(path) => {
-                        let name = path
-                            .file_name()
-                            .and_then(|name| name.to_str())
-                            .unwrap_or("attachment")
-                            .to_owned();
-                        if theme::icon_button(
-                            ui,
-                            Icon::Download,
-                            18.0,
-                            palette.secondary,
-                            palette.text,
-                            crate::i18n::gettext(app.locale, "Save as…").as_ref(),
-                        )
-                        .clicked()
-                        {
-                            actions.push(Action::CloseImagePreview);
-                            actions.push(Action::SaveAttachmentAs { path, name });
+                if !is_strict_view_once {
+                    match saved {
+                        Some(path) => {
+                            let name = path
+                                .file_name()
+                                .and_then(|name| name.to_str())
+                                .unwrap_or("attachment")
+                                .to_owned();
+                            if theme::icon_button(
+                                ui,
+                                Icon::Download,
+                                18.0,
+                                palette.secondary,
+                                palette.text,
+                                crate::i18n::gettext(app.locale, "Save as…").as_ref(),
+                            )
+                            .clicked()
+                            {
+                                actions.push(Action::CloseImagePreview);
+                                actions.push(Action::SaveAttachmentAs { path, name });
+                            }
                         }
-                    }
-                    // Not here yet: fetch it, and return to the chat with it.
-                    None => {
-                        if theme::icon_button(
-                            ui,
-                            Icon::Download,
-                            18.0,
-                            palette.secondary,
-                            palette.text,
-                            crate::i18n::gettext(app.locale, "Download").as_ref(),
-                        )
-                        .clicked()
-                        {
-                            actions.push(Action::CloseImagePreview);
-                            actions.push(Action::Download {
-                                // Asked for in the viewer.
-                                manual: true,
-                                card: None,
-                                chat: chat.to_owned(),
-                                message: message.clone(),
-                            });
+                        None => {
+                            if theme::icon_button(
+                                ui,
+                                Icon::Download,
+                                18.0,
+                                palette.secondary,
+                                palette.text,
+                                crate::i18n::gettext(app.locale, "Download").as_ref(),
+                            )
+                            .clicked()
+                            {
+                                actions.push(Action::CloseImagePreview);
+                                actions.push(Action::Download {
+                                    manual: true,
+                                    card: None,
+                                    chat: chat.to_owned(),
+                                    message: message.clone(),
+                                });
+                            }
                         }
                     }
                 }
@@ -635,8 +636,7 @@ fn still(
         );
         return None;
     };
-    // Registered with the image cache like every other draw site, so a sweep
-    // never releases the picture while it is on screen.
+    let is_strict_view_once = app.is_strict_view_once_message(chat, message);
     let image = crate::ui::widgets::file_image(ui, path);
     match image.load_for_size(ui.ctx(), canvas) {
         Ok(egui::load::TexturePoll::Ready { texture }) => {
@@ -671,56 +671,55 @@ fn still(
                         |ui| {
                             let image_response =
                                 ui.add(image.fit_to_exact_size(size).sense(egui::Sense::click()));
-                            // The same three actions the header offers, on the
-                            // picture itself: copy it, save it, or hand it to
-                            // another app.
-                            let copy_label = crate::i18n::gettext(app.locale, "Copy image");
-                            let save_label = crate::i18n::gettext(app.locale, "Save as…");
-                            let open_label =
-                                crate::i18n::gettext(app.locale, "Open in another app");
-                            let menu_width = crate::ui::widgets::menu_width(
-                                ui,
-                                &[&copy_label, &save_label, &open_label],
-                                true,
-                            )
-                            .max(180.0);
-                            egui::Popup::context_menu(&image_response)
-                                .width(menu_width)
-                                .frame(crate::ui::widgets::menu_frame(&palette))
-                                .show(|ui| {
-                                    if crate::ui::widgets::menu_item(
-                                        ui,
-                                        &palette,
-                                        Some(Icon::Copy),
-                                        &copy_label,
-                                    ) {
-                                        app.actions.push(Action::CopyImage(path.to_owned()));
-                                    }
-                                    if crate::ui::widgets::menu_item(
-                                        ui,
-                                        &palette,
-                                        Some(Icon::Download),
-                                        &save_label,
-                                    ) {
-                                        let name = path
-                                            .file_name()
-                                            .and_then(|name| name.to_str())
-                                            .unwrap_or("image.png")
-                                            .to_owned();
-                                        app.actions.push(Action::SaveAttachmentAs {
-                                            path: path.to_owned(),
-                                            name,
-                                        });
-                                    }
-                                    if crate::ui::widgets::menu_item(
-                                        ui,
-                                        &palette,
-                                        Some(Icon::ExternalLink),
-                                        &open_label,
-                                    ) {
-                                        app.actions.push(Action::OpenFile(path.to_owned()));
-                                    }
-                                });
+                            if !is_strict_view_once {
+                                let copy_label = crate::i18n::gettext(app.locale, "Copy image");
+                                let save_label = crate::i18n::gettext(app.locale, "Save as…");
+                                let open_label =
+                                    crate::i18n::gettext(app.locale, "Open in another app");
+                                let menu_width = crate::ui::widgets::menu_width(
+                                    ui,
+                                    &[&copy_label, &save_label, &open_label],
+                                    true,
+                                )
+                                .max(180.0);
+                                egui::Popup::context_menu(&image_response)
+                                    .width(menu_width)
+                                    .frame(crate::ui::widgets::menu_frame(&palette))
+                                    .show(|ui| {
+                                        if crate::ui::widgets::menu_item(
+                                            ui,
+                                            &palette,
+                                            Some(Icon::Copy),
+                                            &copy_label,
+                                        ) {
+                                            app.actions.push(Action::CopyImage(path.to_owned()));
+                                        }
+                                        if crate::ui::widgets::menu_item(
+                                            ui,
+                                            &palette,
+                                            Some(Icon::Download),
+                                            &save_label,
+                                        ) {
+                                            let name = path
+                                                .file_name()
+                                                .and_then(|name| name.to_str())
+                                                .unwrap_or("image.png")
+                                                .to_owned();
+                                            app.actions.push(Action::SaveAttachmentAs {
+                                                path: path.to_owned(),
+                                                name,
+                                            });
+                                        }
+                                        if crate::ui::widgets::menu_item(
+                                            ui,
+                                            &palette,
+                                            Some(Icon::ExternalLink),
+                                            &open_label,
+                                        ) {
+                                            app.actions.push(Action::OpenFile(path.to_owned()));
+                                        }
+                                    });
+                            }
                             (
                                 ui.layout()
                                     .align_size_within_rect(size, image_response.rect),
@@ -786,9 +785,10 @@ fn still(
                         app.locale,
                         "This image could not be displayed in ZapFast.",
                     ));
-                    if ui
-                        .button(crate::i18n::gettext(app.locale, "Open externally"))
-                        .clicked()
+                    if !is_strict_view_once
+                        && ui
+                            .button(crate::i18n::gettext(app.locale, "Open externally"))
+                            .clicked()
                     {
                         app.actions.push(Action::OpenFile(path.clone()));
                     }

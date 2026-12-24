@@ -3022,6 +3022,7 @@ struct View<'a> {
     gb_cycle_all_speeds: bool,
     gb_blur_messages: bool,
     gb_preserve_view_once: bool,
+    gb_strict_view_once: bool,
     gb_view_once_reveal_on_click: bool,
     gb_view_once_android_pairing: bool,
     gb_revoked_preserved: Option<&'a HashSet<(ChatId, String)>>,
@@ -3501,7 +3502,12 @@ fn messages(app: &mut App, ui: &mut egui::Ui, chat: &Chat, under: f32) {
         gb_cycle_all_speeds: app.settings.gb.cycle_all_voice_speeds,
         gb_blur_messages: app.settings.gb.privacy_blur_mode
             && app.settings.gb.privacy_blur_messages,
-        gb_preserve_view_once: app.settings.gb.preserve_view_once,
+        gb_preserve_view_once: app
+            .settings
+            .gb
+            .worker_config_for(&app.account().id)
+            .receives_view_once_for(&chat.id),
+        gb_strict_view_once: app.is_strict_view_once_chat(&chat.id),
         gb_view_once_reveal_on_click: app.settings.gb.view_once_reveal_on_click,
         gb_view_once_android_pairing: app.settings.gb.view_once_android_pairing,
         gb_revoked_preserved: Some(&app.gb.revoked_preserved),
@@ -5110,8 +5116,9 @@ fn reaction_affordance(
     // reply, and reply's own place where it cannot, so every message the
     // forward dialog accepts offers the control.
     let forward_rect = rect.translate(vec2(outward * if reply_fits { 2.0 } else { 1.0 }, 0.0));
-    let forward_fits =
-        crate::app::can_select(&message.content) && bounds.contains_rect(forward_rect);
+    let forward_fits = crate::app::can_select(&message.content)
+        && !is_strict_view_once(view, message)
+        && bounds.contains_rect(forward_rect);
     let reach = if forward_fits {
         rect.union(forward_rect)
     } else if reply_fits {
@@ -7627,7 +7634,12 @@ pub(crate) fn list_menu(
         gb_translator_enabled: app.settings.gb.translator_enabled,
         gb_cycle_all_speeds: app.settings.gb.cycle_all_voice_speeds,
         gb_blur_messages: false,
-        gb_preserve_view_once: app.settings.gb.preserve_view_once,
+        gb_preserve_view_once: app
+            .settings
+            .gb
+            .worker_config_for(&app.account().id)
+            .receives_view_once_for(&chat.id),
+        gb_strict_view_once: app.is_strict_view_once_chat(&chat.id),
         gb_view_once_reveal_on_click: app.settings.gb.view_once_reveal_on_click,
         gb_view_once_android_pairing: app.settings.gb.view_once_android_pairing,
         gb_revoked_preserved: Some(&app.gb.revoked_preserved),
@@ -7922,7 +7934,9 @@ fn context_menu(
             pinned: !pinned,
         });
     }
+    let strict_vo = is_strict_view_once(view, message);
     if crate::app::can_select(&message.content)
+        && !strict_vo
         && item(
             ui,
             Icon::Forward,
@@ -7932,6 +7946,7 @@ fn context_menu(
         actions.push(forward_action(chat, &message.id));
     }
     if matches!(message.content, Content::Audio { .. })
+        && !strict_vo
         && item(
             ui,
             Icon::Mic,
@@ -7943,10 +7958,8 @@ fn context_menu(
             message: message.id.clone(),
         });
     }
-    // A photo opens the viewer on its own click; a clip plays in its bubble
-    // there, so this is how the album is reached from a chat that holds no
-    // pictures.
-    if let Some(path) = viewer_file(message)
+    if !strict_vo
+        && let Some(path) = viewer_file(message)
         && item(
             ui,
             Icon::Maximize,
@@ -8175,7 +8188,7 @@ fn context_menu(
             }
         }
     }
-    if let Some(media) = message.content.media() {
+    if !strict_vo && let Some(media) = message.content.media() {
         match &media.path {
             Some(path) => {
                 let open = if matches!(message.content, Content::Video { gif: false, .. }) {
@@ -9388,44 +9401,65 @@ fn content(
             None
         }
         Content::PhoneOnly {
-            view_once, once, ..
+            view_once,
+            once,
+            opened,
+            ..
         } => {
             use crate::i18n::gettext;
             use crate::model::OnceMedia;
-            let text = match once {
-                Some(OnceMedia::Photo) => gettext(
-                    view.locale,
-                    "View once photo. For your privacy, it opens only on your phone.",
-                ),
-                Some(OnceMedia::Video) => gettext(
-                    view.locale,
-                    "View once video. For your privacy, it opens only on your phone.",
-                ),
-                Some(OnceMedia::Voice) => gettext(
-                    view.locale,
-                    "View once voice message. For your privacy, it opens only on your phone.",
-                ),
-                Some(OnceMedia::Audio) => gettext(
-                    view.locale,
-                    "View once audio. For your privacy, it opens only on your phone.",
-                ),
-                None if *view_once => gettext(
-                    view.locale,
-                    "View once message. For your privacy, it opens only on your phone.",
-                ),
-                None => gettext(view.locale, "This message can only be seen on your phone."),
+            let text = if *opened {
+                match once {
+                    Some(OnceMedia::Photo) => gettext(view.locale, "View once photo · Opened"),
+                    Some(OnceMedia::Video) => gettext(view.locale, "View once video · Opened"),
+                    Some(OnceMedia::Voice) => {
+                        gettext(view.locale, "View once voice message · Opened")
+                    }
+                    Some(OnceMedia::Audio) => gettext(view.locale, "View once audio · Opened"),
+                    None => gettext(view.locale, "View once message · Opened"),
+                }
+            } else {
+                match once {
+                    Some(OnceMedia::Photo) => gettext(
+                        view.locale,
+                        "View once photo. For your privacy, it opens only on your phone.",
+                    ),
+                    Some(OnceMedia::Video) => gettext(
+                        view.locale,
+                        "View once video. For your privacy, it opens only on your phone.",
+                    ),
+                    Some(OnceMedia::Voice) => gettext(
+                        view.locale,
+                        "View once voice message. For your privacy, it opens only on your phone.",
+                    ),
+                    Some(OnceMedia::Audio) => gettext(
+                        view.locale,
+                        "View once audio. For your privacy, it opens only on your phone.",
+                    ),
+                    None if *view_once => gettext(
+                        view.locale,
+                        "View once message. For your privacy, it opens only on your phone.",
+                    ),
+                    None => gettext(view.locale, "This message can only be seen on your phone."),
+                }
+            };
+            let icon = if *opened {
+                Icon::ViewOnce
+            } else {
+                Icon::Smartphone
             };
             mirrored_row(
                 ui,
                 own,
                 |ui| {
-                    theme::icon(ui, Icon::Smartphone, 14.0, palette.dim);
+                    theme::icon(ui, icon, 14.0, palette.dim);
                 },
                 |ui| {
                     ui.vertical(|ui| {
                         ui.spacing_mut().item_spacing.y = 2.0;
                         theme::text(ui, text, theme::regular(13.5), palette.secondary);
                         if *view_once
+                            && !*opened
                             && !own
                             && view.gb_preserve_view_once
                             && !view.gb_view_once_android_pairing
@@ -9779,6 +9813,7 @@ fn album_content(
         .collect();
     let files: Vec<(PathBuf, String)> = messages
         .iter()
+        .filter(|message| !is_strict_view_once(view, message))
         .filter_map(|message| {
             let path = message.content.media()?.path.as_ref()?;
             Some((path.clone(), attachment_name(&message.content, path)))
@@ -12488,16 +12523,22 @@ fn attachment(
     }
 }
 
-/// Whether a preserved view-once media bubble is currently revealed.
+fn is_strict_view_once(view: &View<'_>, message: &Message) -> bool {
+    view.gb_strict_view_once && !message.from_me && message.content.is_view_once_media()
+}
+
 fn is_view_once_revealed(view: &View<'_>, message: &Message) -> bool {
+    if is_strict_view_once(view, message) {
+        return view
+            .gb_revealed_view_once
+            .is_some_and(|set| set.contains(&(view.chat.id.clone(), message.id.clone())));
+    }
     !view.gb_view_once_reveal_on_click
         || view
             .gb_revealed_view_once
             .is_some_and(|set| set.contains(&(view.chat.id.clone(), message.id.clone())))
 }
 
-/// Compact pill header drawn on preserved view-once media bubbles, with Save
-/// and Hide actions when applicable.
 fn view_once_badge_bar(
     ui: &mut egui::Ui,
     view: &View<'_>,
@@ -12506,6 +12547,7 @@ fn view_once_badge_bar(
     actions: &mut Vec<Action>,
 ) {
     let palette = view.palette;
+    let strict = is_strict_view_once(view, message);
     ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
         ui.spacing_mut().item_spacing.x = 6.0;
         Frame::new()
@@ -12522,7 +12564,8 @@ fn view_once_badge_bar(
                     palette.accent,
                 );
             });
-        if let Some(path) = &media.path
+        if !strict
+            && let Some(path) = &media.path
             && theme::soft_button(
                 ui,
                 &palette,
@@ -12537,7 +12580,22 @@ fn view_once_badge_bar(
                 name: attachment_name(&message.content, path),
             });
         }
-        if view.gb_view_once_reveal_on_click
+        if strict {
+            if theme::soft_button(
+                ui,
+                &palette,
+                Some(Icon::Check),
+                &crate::i18n::gettext(view.locale, "Done"),
+                false,
+            )
+            .clicked()
+            {
+                actions.push(Action::GbConsumeViewOnce {
+                    chat: view.chat.id.clone(),
+                    message: message.id.clone(),
+                });
+            }
+        } else if view.gb_view_once_reveal_on_click
             && theme::soft_button(
                 ui,
                 &palette,
@@ -12556,8 +12614,6 @@ fn view_once_badge_bar(
     ui.add_space(4.0);
 }
 
-/// Clickable masked card for a preserved view-once photo, video, or audio
-/// message when `view_once_reveal_on_click` is enabled.
 #[allow(clippy::too_many_arguments)]
 fn view_once_masked_card(
     ui: &mut egui::Ui,
@@ -12570,6 +12626,11 @@ fn view_once_masked_card(
     actions: &mut Vec<Action>,
 ) {
     let palette = view.palette;
+    let open_prompt = if is_strict_view_once(view, message) {
+        crate::i18n::gettext(view.locale, "Click to open once")
+    } else {
+        crate::i18n::gettext(view.locale, "Click to reveal")
+    };
     let subtitle = match (&media.path, &media.state) {
         (_, MediaState::Downloading) => {
             crate::i18n::gettext(view.locale, "Downloading and decrypting…").into_owned()
@@ -12577,11 +12638,8 @@ fn view_once_masked_card(
         (None, MediaState::Failed(_)) => {
             crate::i18n::gettext(view.locale, "Download failed · Click to retry").into_owned()
         }
-        _ if detail.is_empty() => crate::i18n::gettext(view.locale, "Click to reveal").into_owned(),
-        _ => format!(
-            "{} · {detail}",
-            crate::i18n::gettext(view.locale, "Click to reveal")
-        ),
+        _ if detail.is_empty() => open_prompt.into_owned(),
+        _ => format!("{open_prompt} · {detail}"),
     };
     let response = Frame::new()
         .fill(palette.window.gamma_multiply(0.35))
@@ -14467,6 +14525,7 @@ mod tests {
             gb_cycle_all_speeds: false,
             gb_blur_messages: false,
             gb_preserve_view_once: false,
+            gb_strict_view_once: false,
             gb_view_once_reveal_on_click: false,
             gb_view_once_android_pairing: false,
             gb_revoked_preserved: None,

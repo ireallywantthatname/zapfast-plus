@@ -819,6 +819,7 @@ pub fn populate(app: &mut App) {
                 view_once: true,
                 live_location: false,
                 once: Some(crate::model::OnceMedia::Photo),
+                opened: false,
             },
         ),
         message(ada, "ada-deleted", false, older + 60 * 25, Content::Revoked),
@@ -3427,6 +3428,7 @@ pub fn apply_flags(app: &mut App, page: Option<&str>) {
                             view_once: false,
                             live_location: true,
                             once: None,
+                            opened: false,
                         },
                     ),
                 ];
@@ -16189,6 +16191,7 @@ mod tests {
                 view_once: true,
                 live_location: false,
                 once: None,
+                opened: false,
             },
             Content::Unsupported {
                 what: "Test".into(),

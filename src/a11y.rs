@@ -287,6 +287,22 @@ pub fn content_description(locale: Locale, content: &Content, text: &str) -> Str
             ..
         } => gettext(locale, "Live location").into_owned(),
         Content::PhoneOnly {
+            opened: true,
+            once: Some(kind),
+            ..
+        } => match kind {
+            OnceMedia::Photo => gettext(locale, "View once photo, opened"),
+            OnceMedia::Video => gettext(locale, "View once video, opened"),
+            OnceMedia::Voice => gettext(locale, "View once voice message, opened"),
+            OnceMedia::Audio => gettext(locale, "View once audio, opened"),
+        }
+        .into_owned(),
+        Content::PhoneOnly {
+            view_once: true,
+            opened: true,
+            ..
+        } => gettext(locale, "View once message, opened").into_owned(),
+        Content::PhoneOnly {
             once: Some(kind), ..
         } => match kind {
             OnceMedia::Photo => gettext(locale, "View once photo"),
@@ -667,36 +683,43 @@ mod tests {
                 view_once: false,
                 live_location: true,
                 once: None,
+                opened: false,
             },
             Content::PhoneOnly {
                 view_once: true,
                 live_location: false,
                 once: Some(OnceMedia::Photo),
+                opened: false,
             },
             Content::PhoneOnly {
                 view_once: true,
                 live_location: false,
                 once: Some(OnceMedia::Video),
+                opened: false,
             },
             Content::PhoneOnly {
                 view_once: true,
                 live_location: false,
                 once: Some(OnceMedia::Voice),
+                opened: false,
             },
             Content::PhoneOnly {
                 view_once: true,
                 live_location: false,
                 once: Some(OnceMedia::Audio),
+                opened: false,
             },
             Content::PhoneOnly {
                 view_once: true,
                 live_location: false,
                 once: None,
+                opened: false,
             },
             Content::PhoneOnly {
                 view_once: false,
                 live_location: false,
                 once: None,
+                opened: false,
             },
             Content::Image {
                 caption: None,

@@ -2070,6 +2070,8 @@ impl App {
         // An account left before it was linked was never really added.
         let abandoned =
             (self.adding_account && !self.is_linked()).then(|| self.account().id.clone());
+        self.consume_active_strict_view_once(None);
+        self.gb.pending_strict_view_once = None;
         self.park_composer();
         self.clear_account_ui();
         self.active = index;
@@ -2226,6 +2228,8 @@ impl App {
             self.settings.keep_chats_archived,
         ));
         self.account_before_adding = Some(self.account().id.clone());
+        self.consume_active_strict_view_once(None);
+        self.gb.pending_strict_view_once = None;
         self.park_composer();
         self.clear_account_ui();
         self.accounts.push(account);
@@ -7054,7 +7058,20 @@ impl App {
         };
         match applied {
             Ok(path) => {
-                if want_video {
+                if self
+                    .gb
+                    .pending_strict_view_once
+                    .as_ref()
+                    .is_some_and(|(wanted_chat, wanted_id)| wanted_chat == chat && wanted_id == id)
+                {
+                    self.gb.pending_strict_view_once = None;
+                    if !self.events_hidden && open {
+                        self.actions.push(Action::GbRevealViewOnce {
+                            chat: chat.to_owned(),
+                            message: id.to_owned(),
+                        });
+                    }
+                } else if want_video {
                     self.video_wanted = None;
                     let is_note = self
                         .conversations
@@ -7099,6 +7116,14 @@ impl App {
                 }
             }
             Err(()) => {
+                if self
+                    .gb
+                    .pending_strict_view_once
+                    .as_ref()
+                    .is_some_and(|(wanted_chat, wanted_id)| wanted_chat == chat && wanted_id == id)
+                {
+                    self.gb.pending_strict_view_once = None;
+                }
                 if want_voice {
                     self.voice_wanted = None;
                 }
@@ -7374,6 +7399,8 @@ impl App {
             self.selection = None;
             self.extra_mentions.clear();
             self.gb.revealed_hidden_media.clear();
+            self.gb.pending_strict_view_once = None;
+            self.consume_active_strict_view_once(None);
             self.unread_divider =
                 self.chat(&id)
                     .filter(|chat| chat.unread > 0)
@@ -9203,16 +9230,20 @@ impl App {
                 }
             }
             Action::CloseImagePreview => {
+                let closing_strict = self.image_preview.as_ref().and_then(|preview| {
+                    let key = (preview.chat().to_owned(), preview.message().to_owned());
+                    (self.gb.active_strict_view_once.as_ref() == Some(&key)).then_some(key)
+                });
                 self.preview_avatar_id = None;
-                // The viewer owned the clip on screen, so leaving it releases
-                // the player: a clip that kept playing had its sound over the
-                // chat, and over the next picture opened from the strip.
                 self.video.stop();
                 self.video.set_expanded(false);
                 self.image_preview = None;
                 self.viewer_media.clear();
                 self.viewer_media_chat = None;
                 self.viewer_media_state.clear();
+                if let Some((chat, message)) = closing_strict {
+                    self.consume_strict_view_once(chat, message, Some(ctx));
+                }
                 self.refocus_composer(ctx);
             }
             Action::PreviewSticker(path) => {
@@ -9316,6 +9347,9 @@ impl App {
                 }
             }
             Action::OpenFile(path) => {
+                if self.is_strict_view_once_path(&path) {
+                    return;
+                }
                 let allowed = crate::safety::can_open_attachment(&path);
                 if allowed && matches!(path.try_exists(), Ok(false)) {
                     self.attachment_missing(path);
@@ -9368,11 +9402,20 @@ impl App {
             }
             Action::CancelChatExport => self.backend.send(Command::CancelChatExport),
             Action::SaveAttachmentAs { path, name } => {
+                if self.is_strict_view_once_path(&path) {
+                    return;
+                }
                 self.backend
                     .send(Command::SaveAttachmentAs { source: path, name });
             }
             Action::SaveAttachments { files } => {
-                self.backend.send(Command::SaveAttachments { files });
+                let files: Vec<_> = files
+                    .into_iter()
+                    .filter(|(path, _)| !self.is_strict_view_once_path(path))
+                    .collect();
+                if !files.is_empty() {
+                    self.backend.send(Command::SaveAttachments { files });
+                }
             }
             Action::OpenFolder(path) => {
                 if path.is_dir() {
@@ -9426,6 +9469,9 @@ impl App {
                 self.toast("Copied");
             }
             Action::CopyImage(path) => {
+                if self.is_strict_view_once_path(&path) {
+                    return;
+                }
                 self.backend.send(Command::PrepareClipboardImage(path));
             }
             Action::DismissToast(index) => {
@@ -9560,6 +9606,10 @@ impl App {
                     1 => true,
                     _ => self.forward_reviewing,
                 };
+                let messages: Vec<_> = messages
+                    .into_iter()
+                    .filter(|id| !self.is_strict_view_once_message(&chat, id))
+                    .collect();
                 if !confirmed
                     || messages.is_empty()
                     || self.forward_recipients.len() > self.forward_limit
@@ -10279,6 +10329,48 @@ impl App {
                 }
             }
             Action::GbRevealViewOnce { chat, message } => {
+                if self.is_strict_view_once_message(&chat, &message) {
+                    let media_info = self
+                        .conversations
+                        .get(&chat)
+                        .and_then(|conversation| conversation.message(&message))
+                        .and_then(|row| row.content.media())
+                        .map(|media| {
+                            (
+                                media.path.clone(),
+                                matches!(media.state, MediaState::Downloading),
+                            )
+                        });
+                    match media_info {
+                        Some((Some(_), _)) => {
+                            self.open_strict_view_once_ready(chat, message, ctx);
+                        }
+                        Some((None, downloading)) => {
+                            self.gb.pending_strict_view_once =
+                                Some((chat.clone(), message.clone()));
+                            if !downloading {
+                                if let Some(media) = self
+                                    .conversations
+                                    .get_mut(&chat)
+                                    .and_then(|conversation| conversation.message_mut(&message))
+                                    .and_then(|row| row.content.media_at_mut(None))
+                                {
+                                    media.state = MediaState::Downloading;
+                                }
+                                self.viewer_media_state
+                                    .insert(message.clone(), MediaState::Downloading);
+                                self.backend.send(Command::Download {
+                                    manual: true,
+                                    card: None,
+                                    chat,
+                                    message,
+                                });
+                            }
+                        }
+                        None => {}
+                    }
+                    return;
+                }
                 self.gb
                     .revealed_view_once
                     .insert((chat.clone(), message.clone()));
@@ -10310,6 +10402,13 @@ impl App {
                 }
             }
             Action::GbHideViewOnce { chat, message } => {
+                if self.gb.active_strict_view_once.as_ref()
+                    == Some(&(chat.clone(), message.clone()))
+                    || self.is_strict_view_once_message(&chat, &message)
+                {
+                    self.consume_strict_view_once(chat, message, Some(ctx));
+                    return;
+                }
                 self.gb
                     .revealed_view_once
                     .remove(&(chat.clone(), message.clone()));
@@ -10330,6 +10429,9 @@ impl App {
                 {
                     self.actions.push(Action::CloseImagePreview);
                 }
+            }
+            Action::GbConsumeViewOnce { chat, message } => {
+                self.consume_strict_view_once(chat, message, Some(ctx));
             }
             Action::GbBrowserNavigate(url) => {
                 self.dialog = Some(Dialog::GbBrowser);
@@ -10401,6 +10503,9 @@ impl App {
                 }
             }
             Action::GbForwardAudioAsVoice { chat, message } => {
+                if self.is_strict_view_once_message(&chat, &message) {
+                    return;
+                }
                 self.apply(
                     Action::ShowDialog(Dialog::Forward {
                         chat,
@@ -11256,6 +11361,9 @@ impl App {
                 self.backend.send(Command::PickStickerSource(kind));
             }
             Action::CreateStickerFromMedia { path, kind } => {
+                if self.is_strict_view_once_path(&path) {
+                    return;
+                }
                 self.image_preview = None;
                 self.video.stop();
                 self.player.stop();
@@ -13242,6 +13350,8 @@ impl App {
             return;
         }
         self.app_lock.lock();
+        self.consume_active_strict_view_once(None);
+        self.gb.pending_strict_view_once = None;
         // Nothing private stays readable in the tree behind the lock screen.
         self.announcer.forget_private();
         self.window_focused = false;
@@ -13450,7 +13560,17 @@ impl App {
             self.toast_error(error);
         }
         if let Some(finished) = self.player.take_finished() {
-            self.continue_voice(&finished);
+            if let Some((chat, msg)) = self
+                .gb
+                .active_strict_view_once
+                .as_ref()
+                .filter(|(_, msg)| msg == &finished)
+                .cloned()
+            {
+                self.consume_strict_view_once(chat, msg, Some(ctx));
+            } else {
+                self.continue_voice(&finished);
+            }
         }
         if let Some(error) = self.recording.as_ref().and_then(Recorder::failure) {
             self.recording = None;
@@ -13504,27 +13624,63 @@ impl App {
         if self.image_preview.as_ref().is_some_and(|preview| {
             !preview.chat().is_empty() && self.open_chat.as_deref() != Some(preview.chat())
         }) {
+            let closing_strict = self.image_preview.as_ref().and_then(|preview| {
+                let key = (preview.chat().to_owned(), preview.message().to_owned());
+                (self.gb.active_strict_view_once.as_ref() == Some(&key)).then_some(key)
+            });
             self.image_preview = None;
             self.viewer_media.clear();
             self.viewer_media_chat = None;
             self.viewer_media_state.clear();
+            if let Some((chat, msg)) = closing_strict {
+                self.consume_strict_view_once(chat, msg, Some(ctx));
+            }
         }
-        // Larger frames while the viewer shows the clip, the bubble's size
-        // otherwise. Only a clip on the viewer plays while it is open.
         self.video.set_expanded(
             self.image_preview.is_some() || self.page == Page::Status || pending_video,
         );
         let active_msg = self.video.message().map(str::to_owned);
-        if let Some(crate::video::Notice::Unsupported(path)) = self.video.poll(ctx) {
-            if status_video {
-                self.gb.status_video_failed = active_msg;
-            } else {
-                self.toast(crate::i18n::gettext(
-                    self.locale,
-                    "This video opens in your system player",
-                ));
-                self.actions.push(Action::OpenFile(path));
+        match self.video.poll(ctx) {
+            Some(crate::video::Notice::Unsupported(path)) => {
+                if status_video {
+                    self.gb.status_video_failed = active_msg;
+                } else if active_msg.as_deref().is_some_and(|msg| {
+                    self.gb
+                        .active_strict_view_once
+                        .as_ref()
+                        .is_some_and(|(_, active)| active == msg)
+                }) {
+                    self.gb.active_strict_view_once = None;
+                    self.image_preview = None;
+                    self.viewer_media.clear();
+                    self.viewer_media_chat = None;
+                    self.viewer_media_state.clear();
+                    self.video.stop();
+                    self.video.set_expanded(false);
+                    self.toast(crate::i18n::gettext(
+                        self.locale,
+                        "This view-once video cannot play in-app; open it on your phone.",
+                    ));
+                } else {
+                    self.toast(crate::i18n::gettext(
+                        self.locale,
+                        "This video opens in your system player",
+                    ));
+                    self.actions.push(Action::OpenFile(path));
+                }
             }
+            Some(crate::video::Notice::Finished(finished_msg)) => {
+                if let Some((chat, msg)) = self
+                    .gb
+                    .active_strict_view_once
+                    .as_ref()
+                    .filter(|(_, active)| active == &finished_msg)
+                    .cloned()
+                {
+                    self.consume_strict_view_once(chat, msg, Some(ctx));
+                }
+            }
+            None => {}
         }
     }
 
@@ -13534,6 +13690,14 @@ impl App {
         let Some(chat) = self.open_chat.clone() else {
             return;
         };
+        if self
+            .gb
+            .active_strict_view_once
+            .as_ref()
+            .is_some_and(|(c, m)| c != &chat || m != &message)
+        {
+            self.consume_active_strict_view_once(None);
+        }
         // One sound at a time; a video also ends a run of voice messages.
         self.player.stop();
         self.voice_chat = None;
@@ -13554,6 +13718,213 @@ impl App {
     /// Opens the full-window viewer on `preview`, and asks for the album
     /// around it, so stepping through the chat's photos and clips works from
     /// the first frame.
+    fn open_standalone_viewer(&mut self, preview: PreviewState, ctx: &egui::Context) {
+        if self.video.message() != Some(preview.message()) {
+            self.video.stop();
+        }
+        self.viewer_media.clear();
+        self.viewer_media_state.clear();
+        self.viewer_media_chat = None;
+        self.image_preview = Some(preview);
+        self.dialog = None;
+        self.picker = None;
+        let composer = crate::ui::conversation::composer_id();
+        let followed = crate::ui::overlay::followed(ctx);
+        ctx.memory_mut(|memory| {
+            if let Some(focused) = memory.focused()
+                && (focused == composer || !followed)
+            {
+                memory.surrender_focus(focused);
+            }
+        });
+    }
+
+    pub(crate) fn is_strict_view_once_chat(&self, chat: &str) -> bool {
+        self.settings
+            .gb
+            .worker_config_for(&self.account().id)
+            .strict_view_once_for(chat)
+    }
+
+    pub(crate) fn is_strict_view_once_message(&self, chat: &str, message: &str) -> bool {
+        self.is_strict_view_once_chat(chat)
+            && self
+                .conversations
+                .get(chat)
+                .and_then(|conversation| conversation.message(message))
+                .is_some_and(|row| !row.from_me && row.content.is_view_once_media())
+    }
+
+    fn is_strict_view_once_path(&self, path: &std::path::Path) -> bool {
+        if !crate::archive::once::protected(path) {
+            return false;
+        }
+        let cfg = self.settings.gb.worker_config_for(&self.account().id);
+        self.conversations.iter().any(|(chat, conversation)| {
+            cfg.strict_view_once_for(chat)
+                && conversation.messages.iter().any(|row| {
+                    !row.from_me
+                        && row.content.is_view_once_media()
+                        && row.content.media().and_then(|media| media.path.as_deref()) == Some(path)
+                })
+        })
+    }
+
+    fn open_strict_view_once_ready(&mut self, chat: ChatId, message: String, ctx: &egui::Context) {
+        let Some((content_kind, path)) = self
+            .conversations
+            .get(&chat)
+            .and_then(|conversation| conversation.message(&message))
+            .filter(|row| !row.from_me && row.content.is_view_once_media())
+            .and_then(|row| {
+                let path = row.content.media()?.path.clone()?;
+                let kind = crate::model::OnceMedia::of(&row.content)?;
+                Some((kind, path))
+            })
+        else {
+            return;
+        };
+        if self
+            .gb
+            .active_strict_view_once
+            .as_ref()
+            .is_some_and(|(c, m)| c != &chat || m != &message)
+        {
+            self.consume_active_strict_view_once(Some(ctx));
+        }
+        match content_kind {
+            crate::model::OnceMedia::Photo => {
+                if !crate::image_preview::can_view(&path) || !path.is_file() {
+                    self.toast(crate::i18n::gettext(
+                        self.locale,
+                        "This view-once photo cannot open in-app; open it on your phone.",
+                    ));
+                    return;
+                }
+                self.gb.active_strict_view_once = Some((chat.clone(), message.clone()));
+                self.open_standalone_viewer(PreviewState::new(Some(path), chat, message), ctx);
+            }
+            crate::model::OnceMedia::Video => {
+                if !path.is_file() {
+                    self.toast(crate::i18n::gettext(
+                        self.locale,
+                        "This view-once video cannot play in-app; open it on your phone.",
+                    ));
+                    return;
+                }
+                self.player.stop();
+                self.voice_chat = None;
+                self.voice_wanted = None;
+                self.gb.active_strict_view_once = Some((chat.clone(), message.clone()));
+                self.open_standalone_viewer(
+                    PreviewState::new_clip(path.clone(), chat.clone(), message.clone()),
+                    ctx,
+                );
+                self.video.set_expanded(true);
+                self.video.toggle(&message, &path);
+                self.video_chat = Some(chat);
+                self.video.resume();
+            }
+            crate::model::OnceMedia::Voice | crate::model::OnceMedia::Audio => {
+                self.gb.active_strict_view_once = Some((chat.clone(), message.clone()));
+                self.gb.revealed_view_once.insert((chat, message.clone()));
+                self.play_voice(message, path);
+            }
+        }
+    }
+
+    fn consume_active_strict_view_once(&mut self, ctx: Option<&egui::Context>) {
+        if let Some((chat, message)) = self.gb.active_strict_view_once.take() {
+            self.consume_strict_view_once(chat, message, ctx);
+        }
+    }
+
+    fn consume_strict_view_once(
+        &mut self,
+        chat: ChatId,
+        message: String,
+        ctx: Option<&egui::Context>,
+    ) {
+        if self
+            .gb
+            .active_strict_view_once
+            .as_ref()
+            .is_some_and(|(c, m)| c == &chat && m == &message)
+        {
+            self.gb.active_strict_view_once = None;
+        }
+        if self
+            .gb
+            .pending_strict_view_once
+            .as_ref()
+            .is_some_and(|(c, m)| c == &chat && m == &message)
+        {
+            self.gb.pending_strict_view_once = None;
+        }
+        self.gb
+            .revealed_view_once
+            .remove(&(chat.clone(), message.clone()));
+        if self.player.current() == Some(message.as_str()) {
+            self.player.stop();
+            self.voice_chat = None;
+            self.voice_clip_chat = None;
+            self.voice_wanted = None;
+        }
+        if self.video.message() == Some(message.as_str()) {
+            self.video.stop();
+            self.video.set_expanded(false);
+            self.video_chat = None;
+        }
+        if self
+            .image_preview
+            .as_ref()
+            .is_some_and(|preview| preview.chat() == chat && preview.message() == message)
+        {
+            self.image_preview = None;
+            self.viewer_media.clear();
+            self.viewer_media_chat = None;
+            self.viewer_media_state.clear();
+        }
+        let consumed_info = self
+            .conversations
+            .get_mut(&chat)
+            .and_then(|conversation| conversation.message_mut(&message))
+            .filter(|row| !row.from_me && row.content.is_view_once_media())
+            .map(|row| {
+                let path = row.content.media().and_then(|media| media.path.clone());
+                let once = crate::model::OnceMedia::of(&row.content);
+                let sender = row.sender.clone();
+                let already_played = row.status == Delivery::Played;
+                row.content = Content::PhoneOnly {
+                    view_once: true,
+                    live_location: false,
+                    once,
+                    opened: true,
+                };
+                row.thumbnail = None;
+                row.status = Delivery::Played;
+                (path, sender, already_played)
+            });
+        let Some((path, sender, already_played)) = consumed_info else {
+            return;
+        };
+        if let (Some(path), Some(ctx)) = (path, ctx) {
+            crate::image_cache::forget(ctx, &crate::util::image_uri(&path));
+        }
+        let cfg = self.settings.gb.worker_config_for(&self.account().id);
+        let first_receipt = !already_played && self.played_told.insert(message.clone());
+        let send_receipt = first_receipt
+            && self.account().settings.send_read_receipts
+            && !cfg.hide_blue_ticks_for(&chat)
+            && !self.settings.gb.read_receipts_on_reply;
+        self.backend.send(Command::ConsumeViewOnce {
+            chat,
+            message,
+            sender,
+            send_receipt,
+        });
+    }
+
     fn open_viewer(&mut self, preview: PreviewState, ctx: &egui::Context) {
         // The viewer takes the screen: a clip playing in the chat behind it
         // would keep its sound over whatever opens here.
@@ -13639,6 +14010,14 @@ impl App {
 
     /// Plays or pauses audio and sends the first played receipt when needed.
     fn play_voice(&mut self, message: String, path: PathBuf) {
+        if self
+            .gb
+            .active_strict_view_once
+            .as_ref()
+            .is_some_and(|(_, active)| active != &message)
+        {
+            self.consume_active_strict_view_once(None);
+        }
         self.video.stop();
         self.voice_wanted = None;
         self.sticker_audio_wanted = None;
@@ -13655,6 +14034,7 @@ impl App {
     /// Plays or pauses an audio sticker's sound clip at natural 1x speed
     /// without advancing into subsequent voice notes or sending played receipts.
     fn play_sticker_audio(&mut self, message: String, path: PathBuf) {
+        self.consume_active_strict_view_once(None);
         self.video.stop();
         self.voice_wanted = None;
         self.sticker_audio_wanted = None;
@@ -13808,6 +14188,7 @@ impl App {
         if !voice_note(&conversation.messages[position]) {
             return None;
         }
+        let strict_vo = self.is_strict_view_once_chat(chat);
         conversation.messages[position + 1..]
             .iter()
             .take_while(|message| voice_note(message))
@@ -13815,6 +14196,7 @@ impl App {
                 !message.from_me
                     && message.status != Delivery::Played
                     && !self.played_told.contains(&message.id)
+                    && !(strict_vo && message.content.is_view_once_media())
             })
             .map(|message| message.id.clone())
     }
@@ -14541,6 +14923,7 @@ impl App {
     }
 
     pub fn save_state(&mut self) {
+        self.consume_active_strict_view_once(None);
         if self.settings_dirty {
             self.save_settings();
         }
@@ -22649,6 +23032,7 @@ mod tests {
                 view_once: true,
                 live_location: false,
                 once: None,
+                opened: false,
             },
             Content::Unsupported {
                 what: "Test".into(),
@@ -24553,6 +24937,124 @@ mod tests {
                 .revealed_view_once
                 .contains(&(chat.into(), "vo-photo".into()))
         );
+    }
+
+    #[test]
+    fn strict_view_once_opens_standalone_blocks_exports_and_consumes_on_close() {
+        let mut app = app();
+        let (backend, mut commands) = Backend::recording();
+        app.backend = backend;
+        let chat = "fixture@s.whatsapp.net";
+        app.open_chat = Some(chat.into());
+        app.settings
+            .gb
+            .set_view_once_mode(crate::gb::ViewOnceMode::StrictOnce);
+
+        let dir = tempfile::tempdir().unwrap();
+        let photo_path = dir.path().join(".zf-once-photo.jpg");
+        std::fs::write(&photo_path, b"jpg").unwrap();
+
+        let mut photo = message(chat, "strict-photo", 1);
+        photo.from_me = false;
+        photo.content = Content::Image {
+            motion: None,
+            caption: None,
+            media: Media {
+                view_once: true,
+                mime: "image/jpeg".into(),
+                size: 3,
+                width: Some(10),
+                height: Some(10),
+                album: None,
+                path: Some(photo_path.clone()),
+                state: MediaState::Idle,
+            },
+        };
+        let mut voice1 = message(chat, "plain-voice", 2);
+        voice1.from_me = false;
+        voice1.content = Content::Audio {
+            media: Media {
+                view_once: false,
+                mime: "audio/ogg".into(),
+                size: 10,
+                width: None,
+                height: None,
+                album: None,
+                path: Some(dir.path().join("plain.ogg")),
+                state: MediaState::Idle,
+            },
+            seconds: Some(2),
+            voice_note: true,
+            waveform: Vec::new(),
+        };
+        let mut vo_voice = message(chat, "strict-voice", 3);
+        vo_voice.from_me = false;
+        vo_voice.content = Content::Audio {
+            media: Media {
+                view_once: true,
+                mime: "audio/ogg".into(),
+                size: 10,
+                width: None,
+                height: None,
+                album: None,
+                path: Some(dir.path().join(".zf-once-voice.ogg")),
+                state: MediaState::Idle,
+            },
+            seconds: Some(2),
+            voice_note: true,
+            waveform: Vec::new(),
+        };
+        app.conversations
+            .entry(chat.into())
+            .or_default()
+            .merge(vec![photo, voice1, vo_voice], false);
+
+        assert_eq!(app.next_voice_after(chat, "plain-voice"), None);
+
+        let ctx = egui::Context::default();
+        app.apply(
+            Action::SaveAttachmentAs {
+                path: photo_path.clone(),
+                name: "secret.jpg".into(),
+            },
+            &ctx,
+        );
+        app.apply(Action::CopyImage(photo_path.clone()), &ctx);
+        app.apply(Action::OpenFile(photo_path.clone()), &ctx);
+        assert!(commands.try_recv().is_err());
+
+        app.apply(
+            Action::GbRevealViewOnce {
+                chat: chat.into(),
+                message: "strict-photo".into(),
+            },
+            &ctx,
+        );
+        assert!(app.image_preview.is_some());
+        assert_eq!(
+            app.gb.active_strict_view_once,
+            Some((chat.into(), "strict-photo".into()))
+        );
+        assert!(commands.try_recv().is_err());
+
+        app.apply(Action::CloseImagePreview, &ctx);
+        assert!(app.image_preview.is_none());
+        assert!(app.gb.active_strict_view_once.is_none());
+        assert!(matches!(
+            commands.try_recv(),
+            Ok(Command::ConsumeViewOnce {
+                ref message,
+                send_receipt: true,
+                ..
+            }) if message == "strict-photo"
+        ));
+        let row = app
+            .conversations
+            .get(chat)
+            .unwrap()
+            .message("strict-photo")
+            .unwrap();
+        assert!(row.content.is_opened_view_once());
     }
 
     /// Checks that carousel download results update only the requested card.

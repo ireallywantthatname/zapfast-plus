@@ -140,7 +140,19 @@ pub struct StatusEntry {
     pub viewers: Vec<StatusViewer>,
 }
 
-/// Companion pairing identity used when View-Once compatibility mode is enabled.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ViewOnceMode {
+    PhoneOnly,
+    StrictOnce,
+    #[default]
+    Preserve,
+}
+
+impl ViewOnceMode {
+    pub const ALL: [Self; 3] = [Self::Preserve, Self::StrictOnce, Self::PhoneOnly];
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ViewOncePairingProfile {
@@ -444,37 +456,67 @@ pub struct ChatPrivacyOverride {
     pub hide_typing_recording: bool,
     /// Suppress status view receipts for this contact's statuses.
     pub hide_status_view: bool,
-    /// Override global View-Once preservation (`None` inherits the global setting).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub hide_view_once: Option<bool>,
-    /// Per-chat Ghost Mode: hides blue ticks, typing/recording, status views, and skips auto-replies.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub view_once_mode: Option<ViewOnceMode>,
     pub ghost_mode: bool,
 }
 
 impl ChatPrivacyOverride {
+    pub const fn effective_view_once_mode(self) -> Option<ViewOnceMode> {
+        match self.view_once_mode {
+            Some(mode) => Some(mode),
+            None => match self.hide_view_once {
+                Some(true) => Some(ViewOnceMode::Preserve),
+                Some(false) => Some(ViewOnceMode::PhoneOnly),
+                None => None,
+            },
+        }
+    }
+
+    pub fn set_view_once_mode(&mut self, mode: Option<ViewOnceMode>) {
+        self.view_once_mode = mode;
+        self.hide_view_once = mode.map(|m| m == ViewOnceMode::Preserve);
+    }
+
     pub const fn is_default(self) -> bool {
         !self.hide_blue_ticks
             && !self.hide_second_tick
             && !self.hide_typing_recording
             && !self.hide_status_view
             && self.hide_view_once.is_none()
+            && self.view_once_mode.is_none()
             && !self.ghost_mode
     }
 
-    /// Merges two overrides (for example when a `@lid` key canonicalizes onto an existing PN key),
-    /// preserving any enabled privacy protection from either side.
     pub const fn merge(self, other: Self) -> Self {
+        let merged_mode = match (
+            self.effective_view_once_mode(),
+            other.effective_view_once_mode(),
+        ) {
+            (Some(ViewOnceMode::Preserve), _) | (_, Some(ViewOnceMode::Preserve)) => {
+                Some(ViewOnceMode::Preserve)
+            }
+            (Some(ViewOnceMode::StrictOnce), _) | (_, Some(ViewOnceMode::StrictOnce)) => {
+                Some(ViewOnceMode::StrictOnce)
+            }
+            (Some(ViewOnceMode::PhoneOnly), _) | (_, Some(ViewOnceMode::PhoneOnly)) => {
+                Some(ViewOnceMode::PhoneOnly)
+            }
+            (None, None) => None,
+        };
         Self {
             hide_blue_ticks: self.hide_blue_ticks || other.hide_blue_ticks,
             hide_second_tick: self.hide_second_tick || other.hide_second_tick,
             hide_typing_recording: self.hide_typing_recording || other.hide_typing_recording,
             hide_status_view: self.hide_status_view || other.hide_status_view,
-            hide_view_once: match (self.hide_view_once, other.hide_view_once) {
-                (Some(a), Some(b)) => Some(a || b),
-                (Some(a), None) => Some(a),
-                (None, Some(b)) => Some(b),
-                (None, None) => None,
+            hide_view_once: match merged_mode {
+                Some(ViewOnceMode::Preserve) => Some(true),
+                Some(ViewOnceMode::StrictOnce) | Some(ViewOnceMode::PhoneOnly) => Some(false),
+                None => None,
             },
+            view_once_mode: merged_mode,
             ghost_mode: self.ghost_mode || other.ghost_mode,
         }
     }
@@ -725,9 +767,8 @@ pub struct GbWorkerConfig {
     pub anti_delete_status: bool,
     pub anonymous_status_view: bool,
     pub send_images_hd: bool,
-    /// Preserve and decrypt View-Once media locally when media keys arrive.
     pub preserve_view_once: bool,
-    /// Pair fresh sessions with a mobile-compatible ClientProfile and DeviceProps for live View-Once keys.
+    pub view_once_mode: Option<ViewOnceMode>,
     pub view_once_android_pairing: bool,
     /// Kept in sync with `view_once_pairing_profile == ViewOncePairingProfile::Business`.
     pub view_once_android_business: bool,
@@ -776,6 +817,7 @@ impl Default for GbWorkerConfig {
             anonymous_status_view: false,
             send_images_hd: false,
             preserve_view_once: false,
+            view_once_mode: None,
             view_once_android_pairing: false,
             view_once_android_business: false,
             view_once_pairing_profile: ViewOncePairingProfile::default(),
@@ -803,6 +845,7 @@ impl GbWorkerConfig {
     pub fn effective_privacy(&self, chat: &str) -> ChatPrivacyOverride {
         let ov = self.chat_privacy.get(chat).copied().unwrap_or_default();
         let ghost = self.ghost_mode || ov.ghost_mode;
+        let view_once = self.view_once_mode_for(chat);
         ChatPrivacyOverride {
             hide_blue_ticks: ghost
                 || self.hide_second_tick
@@ -811,7 +854,8 @@ impl GbWorkerConfig {
             hide_second_tick: ghost || self.hide_second_tick || ov.hide_second_tick,
             hide_typing_recording: ghost || ov.hide_typing_recording,
             hide_status_view: ghost || self.anonymous_status_view || ov.hide_status_view,
-            hide_view_once: Some(self.preserve_view_once_for(chat)),
+            hide_view_once: Some(view_once == ViewOnceMode::Preserve),
+            view_once_mode: Some(view_once),
             ghost_mode: ghost,
         }
     }
@@ -854,13 +898,43 @@ impl GbWorkerConfig {
         self.ghost_mode || self.anonymous_status_view || ov.ghost_mode || ov.hide_status_view
     }
 
-    /// Whether incoming View-Once media in `chat` should be preserved locally.
-    pub fn preserve_view_once_for(&self, chat: &str) -> bool {
-        let ov = self.chat_privacy.get(chat).copied().unwrap_or_default();
-        match ov.hide_view_once {
-            Some(explicit) => explicit,
-            None => self.preserve_view_once || ov.ghost_mode,
+    pub const fn effective_view_once_mode(&self) -> ViewOnceMode {
+        match self.view_once_mode {
+            Some(mode) => mode,
+            None if self.preserve_view_once => ViewOnceMode::Preserve,
+            None => ViewOnceMode::PhoneOnly,
         }
+    }
+
+    pub fn view_once_mode_for(&self, chat: &str) -> ViewOnceMode {
+        let ov = self.chat_privacy.get(chat).copied().unwrap_or_default();
+        match ov.effective_view_once_mode() {
+            Some(explicit) => explicit,
+            None if ov.ghost_mode => ViewOnceMode::Preserve,
+            None => self.effective_view_once_mode(),
+        }
+    }
+
+    pub fn receives_view_once_for(&self, chat: &str) -> bool {
+        self.view_once_mode_for(chat) != ViewOnceMode::PhoneOnly
+    }
+
+    pub fn strict_view_once_for(&self, chat: &str) -> bool {
+        self.view_once_mode_for(chat) == ViewOnceMode::StrictOnce
+    }
+
+    pub fn any_receives_view_once(&self) -> bool {
+        self.effective_view_once_mode() != ViewOnceMode::PhoneOnly
+            || self.chat_privacy.values().any(|ov| {
+                ov.ghost_mode
+                    || ov
+                        .effective_view_once_mode()
+                        .is_some_and(|mode| mode != ViewOnceMode::PhoneOnly)
+            })
+    }
+
+    pub fn preserve_view_once_for(&self, chat: &str) -> bool {
+        self.view_once_mode_for(chat) == ViewOnceMode::Preserve
     }
 
     /// Returns the incoming call blocking action for `chat`, if any.
@@ -913,9 +987,9 @@ pub struct GbSettings {
     pub privacy_blur_previews: bool,
     /// 8b. Also obscure open conversation bubbles while privacy blur is active.
     pub privacy_blur_messages: bool,
-    /// View-Once preservation: decrypt and store incoming view-once media locally when media keys arrive.
     pub preserve_view_once: bool,
-    /// View-Once mask: require clicking a preserved view-once card before revealing its preview inline.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub view_once_mode: Option<ViewOnceMode>,
     pub view_once_reveal_on_click: bool,
     /// View-Once pairing compatibility: register fresh sessions with a mobile-compatible profile.
     pub view_once_android_pairing: bool,
@@ -1046,6 +1120,7 @@ impl Default for GbSettings {
             privacy_blur_previews: true,
             privacy_blur_messages: false,
             preserve_view_once: true,
+            view_once_mode: None,
             view_once_reveal_on_click: true,
             view_once_android_pairing: false,
             view_once_android_business: false,
@@ -1108,8 +1183,19 @@ impl Default for GbSettings {
 }
 
 impl GbSettings {
-    /// Resolves the active View-Once pairing profile, migrating legacy
-    /// `view_once_android_business: true` configs when `view_once_pairing_profile` is absent.
+    pub const fn effective_view_once_mode(&self) -> ViewOnceMode {
+        match self.view_once_mode {
+            Some(mode) => mode,
+            None if self.preserve_view_once => ViewOnceMode::Preserve,
+            None => ViewOnceMode::PhoneOnly,
+        }
+    }
+
+    pub fn set_view_once_mode(&mut self, mode: ViewOnceMode) {
+        self.view_once_mode = Some(mode);
+        self.preserve_view_once = mode == ViewOnceMode::Preserve;
+    }
+
     pub fn effective_view_once_pairing_profile(&self) -> ViewOncePairingProfile {
         match self.view_once_pairing_profile {
             Some(profile) => profile,
@@ -1313,6 +1399,7 @@ impl GbSettings {
 
     pub fn worker_config_for(&self, account: &AccountId) -> GbWorkerConfig {
         let view_once_pairing_profile = self.effective_view_once_pairing_profile();
+        let view_once_mode = self.effective_view_once_mode();
         GbWorkerConfig {
             freeze_last_seen: self.freeze_last_seen || self.ghost_mode,
             hide_second_tick: self.hide_second_tick || self.ghost_mode,
@@ -1323,7 +1410,8 @@ impl GbSettings {
             anti_delete_status: self.anti_delete_status,
             anonymous_status_view: self.anonymous_status_view || self.ghost_mode,
             send_images_hd: self.send_images_hd,
-            preserve_view_once: self.preserve_view_once,
+            preserve_view_once: view_once_mode == ViewOnceMode::Preserve,
+            view_once_mode: Some(view_once_mode),
             view_once_android_pairing: self.view_once_android_pairing,
             view_once_android_business: view_once_pairing_profile
                 == ViewOncePairingProfile::Business,
@@ -1397,9 +1485,9 @@ pub struct GbRuntimeState {
     pub pending_read_receipts: HashSet<ChatId>,
     /// Messages whose sender sent a REVOKE while `anti_delete_messages` was on (#5).
     pub revoked_preserved: HashSet<(ChatId, String)>,
-    /// Preserved view-once messages revealed in the current session.
     pub revealed_view_once: HashSet<(ChatId, String)>,
-    /// Hidden per-chat media messages revealed in the current session (module 41).
+    pub active_strict_view_once: Option<(ChatId, String)>,
+    pub pending_strict_view_once: Option<(ChatId, String)>,
     pub revealed_hidden_media: HashSet<(ChatId, String)>,
     /// Integrated reader/browser runtime state (module 26).
     pub browser: crate::browser::BrowserState,
@@ -1510,6 +1598,8 @@ impl Default for GbRuntimeState {
             pending_read_receipts: HashSet::new(),
             revoked_preserved: HashSet::new(),
             revealed_view_once: HashSet::new(),
+            active_strict_view_once: None,
+            pending_strict_view_once: None,
             revealed_hidden_media: HashSet::new(),
             browser: crate::browser::BrowserState::default(),
             cleanup_filter: crate::archive::cleanup::SelectiveCleanFilter {
@@ -2079,11 +2169,15 @@ pub fn export_chat_media(
     let mut copied = 0usize;
     let mut missing = Vec::new();
     for msg in messages {
+        if msg.content.is_view_once_media() {
+            continue;
+        }
         let Some(media) = msg.content.media() else {
             continue;
         };
         if let Some(src) = &media.path
             && src.exists()
+            && !crate::archive::once::protected(src)
         {
             let name = src
                 .file_name()
@@ -2372,6 +2466,133 @@ mod tests {
             ViewOncePairingProfile::Ios
         );
         assert!(!roundtrip.view_once_android_business);
+    }
+
+    #[test]
+    fn view_once_mode_migration_per_chat_overrides_and_export_filter() {
+        let legacy_on: GbSettings =
+            serde_json::from_str(r#"{"preserve_view_once": true}"#).unwrap();
+        assert_eq!(legacy_on.effective_view_once_mode(), ViewOnceMode::Preserve);
+        assert!(
+            legacy_on
+                .worker_config()
+                .preserve_view_once_for("a@s.whatsapp.net")
+        );
+        assert!(
+            legacy_on
+                .worker_config()
+                .receives_view_once_for("a@s.whatsapp.net")
+        );
+        assert!(
+            !legacy_on
+                .worker_config()
+                .strict_view_once_for("a@s.whatsapp.net")
+        );
+
+        let legacy_off: GbSettings =
+            serde_json::from_str(r#"{"preserve_view_once": false}"#).unwrap();
+        assert_eq!(
+            legacy_off.effective_view_once_mode(),
+            ViewOnceMode::PhoneOnly
+        );
+        assert!(
+            !legacy_off
+                .worker_config()
+                .receives_view_once_for("a@s.whatsapp.net")
+        );
+
+        let mut settings = GbSettings::default();
+        settings.set_view_once_mode(ViewOnceMode::StrictOnce);
+        assert_eq!(
+            settings.effective_view_once_mode(),
+            ViewOnceMode::StrictOnce
+        );
+        assert!(!settings.preserve_view_once);
+        let roundtrip: GbSettings =
+            serde_json::from_str(&serde_json::to_string(&settings).unwrap()).unwrap();
+        assert_eq!(
+            roundtrip.effective_view_once_mode(),
+            ViewOnceMode::StrictOnce
+        );
+
+        let mut preserve_ov = ChatPrivacyOverride::default();
+        preserve_ov.set_view_once_mode(Some(ViewOnceMode::Preserve));
+        settings
+            .chat_privacy
+            .insert("keep@s.whatsapp.net".into(), preserve_ov);
+
+        let mut phone_ov = ChatPrivacyOverride::default();
+        phone_ov.set_view_once_mode(Some(ViewOnceMode::PhoneOnly));
+        settings
+            .chat_privacy
+            .insert("phone@s.whatsapp.net".into(), phone_ov);
+
+        let cfg = settings.worker_config();
+        assert_eq!(
+            cfg.view_once_mode_for("default@s.whatsapp.net"),
+            ViewOnceMode::StrictOnce
+        );
+        assert!(cfg.strict_view_once_for("default@s.whatsapp.net"));
+        assert!(cfg.receives_view_once_for("default@s.whatsapp.net"));
+        assert!(!cfg.preserve_view_once_for("default@s.whatsapp.net"));
+        assert_eq!(
+            cfg.view_once_mode_for("keep@s.whatsapp.net"),
+            ViewOnceMode::Preserve
+        );
+        assert_eq!(
+            cfg.view_once_mode_for("phone@s.whatsapp.net"),
+            ViewOnceMode::PhoneOnly
+        );
+
+        let dir = tempfile::tempdir().unwrap();
+        let normal = dir.path().join("normal.jpg");
+        let protected = dir.path().join(".zf-once-secret.jpg");
+        std::fs::write(&normal, b"normal").unwrap();
+        std::fs::write(&protected, b"secret").unwrap();
+        let make_img = |id: &str, path: PathBuf, view_once: bool| Message {
+            id: id.into(),
+            chat: "chat@s.whatsapp.net".into(),
+            sender: "chat@s.whatsapp.net".into(),
+            sender_name: None,
+            from_me: false,
+            timestamp: 100,
+            content: crate::model::Content::Image {
+                caption: None,
+                motion: None,
+                media: crate::model::Media {
+                    view_once,
+                    mime: "image/jpeg".into(),
+                    size: 6,
+                    width: None,
+                    height: None,
+                    album: None,
+                    path: Some(path),
+                    state: crate::model::MediaState::Idle,
+                },
+            },
+            status: crate::model::Delivery::None,
+            delivered_at: None,
+            read_at: None,
+            quoted: None,
+            reactions: Vec::new(),
+            history_order: None,
+            edited: false,
+            mentions: Vec::new(),
+            forwarded: false,
+            thumbnail: None,
+        };
+        let dest = tempfile::tempdir().unwrap();
+        let (copied, missing, _folder) = export_chat_media(
+            "chat",
+            &[
+                make_img("m1", normal, false),
+                make_img("m2", protected, true),
+            ],
+            dest.path(),
+        )
+        .unwrap();
+        assert_eq!(copied, 1);
+        assert!(missing.is_empty());
     }
 
     #[test]
@@ -2751,6 +2972,7 @@ mod tests {
                 hide_typing_recording: true,
                 hide_status_view: true,
                 hide_view_once: Some(false),
+                view_once_mode: None,
                 ghost_mode: false,
             },
         );

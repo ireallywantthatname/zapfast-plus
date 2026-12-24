@@ -27,6 +27,38 @@ pub(super) fn append_sections(app: &App, out: &mut Vec<Section>) {
     out.push(interface_section(app));
 }
 
+fn view_once_mode_label(locale: crate::i18n::Locale, mode: crate::gb::ViewOnceMode) -> String {
+    match mode {
+        crate::gb::ViewOnceMode::Preserve => {
+            gettext(locale, "Preserve (unlimited replay)").into_owned()
+        }
+        crate::gb::ViewOnceMode::StrictOnce => {
+            gettext(locale, "View once only (strict)").into_owned()
+        }
+        crate::gb::ViewOnceMode::PhoneOnly => gettext(locale, "Phone only (disabled)").into_owned(),
+    }
+}
+
+fn view_once_mode_hint(locale: crate::i18n::Locale, mode: crate::gb::ViewOnceMode) -> String {
+    match mode {
+        crate::gb::ViewOnceMode::Preserve => gettext(
+            locale,
+            "Decrypts and saves view-once photos, videos, and audio locally when media keys arrive, allowing unlimited replay and saving without sending an open receipt.",
+        )
+        .into_owned(),
+        crate::gb::ViewOnceMode::StrictOnce => gettext(
+            locale,
+            "Opens view-once photos, videos, and audio once on desktop, hides save and copy actions, deletes the cached file after viewing, and sends an opened receipt unless receipts are suppressed.",
+        )
+        .into_owned(),
+        crate::gb::ViewOnceMode::PhoneOnly => gettext(
+            locale,
+            "Shows a phone-only placeholder instead of decrypting incoming view-once media on desktop.",
+        )
+        .into_owned(),
+    }
+}
+
 fn gb_switch(
     ui: &mut egui::Ui,
     app: &mut App,
@@ -157,32 +189,44 @@ fn privacy_section(app: &App) -> Section {
         },
     );
 
-    // Visualização única: preservação, máscara ao clicar e modo de pareamento Android
+    let current_vo_mode = app.settings.gb.effective_view_once_mode();
     s.row(
-        gettext(locale, "View and preserve view-once media").into_owned(),
-        gettext(locale, "Decrypts and saves view-once photos, videos, and audio locally when media keys arrive, allowing unlimited replay and saving without sending an open receipt.").into_owned(),
-        |ui, app| {
-            gb_switch(
-                ui,
-                app,
-                |g| g.preserve_view_once,
-                |g, v| g.preserve_view_once = v,
-            );
+        gettext(locale, "View-once media handling").into_owned(),
+        gettext(locale, "Choose how incoming view-once photos, videos, and audio are handled on desktop: preserve for unlimited replay, open once strictly without saving, or leave on your phone.").into_owned(),
+        move |ui, app| {
+            let current = app.settings.gb.effective_view_once_mode();
+            let selected = view_once_mode_label(locale, current);
+            egui::ComboBox::from_id_salt("gb-view-once-mode")
+                .selected_text(selected)
+                .width(210.0)
+                .show_ui(ui, |ui| {
+                    for mode in crate::gb::ViewOnceMode::ALL {
+                        let resp = ui
+                            .selectable_label(current == mode, view_once_mode_label(locale, mode))
+                            .on_hover_text(view_once_mode_hint(locale, mode));
+                        if resp.clicked() && current != mode {
+                            app.settings.gb.set_view_once_mode(mode);
+                            app.actions.push(Action::GbSyncSettings);
+                        }
+                    }
+                });
         },
     );
 
-    s.row(
-        gettext(locale, "Hide preview until clicked (view-once)").into_owned(),
-        gettext(locale, "Shows preserved view-once media as a discreet card until you click to reveal it, with an option to hide it again.").into_owned(),
-        |ui, app| {
-            gb_switch(
-                ui,
-                app,
-                |g| g.view_once_reveal_on_click,
-                |g, v| g.view_once_reveal_on_click = v,
-            );
-        },
-    );
+    if current_vo_mode == crate::gb::ViewOnceMode::Preserve {
+        s.row(
+            gettext(locale, "Hide preview until clicked (view-once)").into_owned(),
+            gettext(locale, "Shows preserved view-once media as a discreet card until you click to reveal it, with an option to hide it again.").into_owned(),
+            |ui, app| {
+                gb_switch(
+                    ui,
+                    app,
+                    |g| g.view_once_reveal_on_click,
+                    |g, v| g.view_once_reveal_on_click = v,
+                );
+            },
+        );
+    }
 
     let linked = app.is_linked();
     let android_pairing_on = app.settings.gb.view_once_android_pairing;
@@ -3667,29 +3711,38 @@ fn show_chat_privacy_dialog(app: &mut App, ui: &mut egui::Ui, chat: &str) {
     ui.horizontal(|ui| {
         theme::text(
             ui,
-            gettext(locale, "View-once preservation:"),
+            gettext(locale, "View-once handling:"),
             theme::medium(12.5),
             palette.secondary,
         );
-        let vo_label = match draft.hide_view_once {
+        let current_override = draft.effective_view_once_mode();
+        let vo_label = match current_override {
             None => gettext(locale, "Inherit global"),
-            Some(true) => gettext(locale, "Always preserve"),
-            Some(false) => gettext(locale, "Do not preserve"),
+            Some(crate::gb::ViewOnceMode::Preserve) => gettext(locale, "Always preserve"),
+            Some(crate::gb::ViewOnceMode::StrictOnce) => gettext(locale, "View once only"),
+            Some(crate::gb::ViewOnceMode::PhoneOnly) => gettext(locale, "Phone only"),
         };
         egui::ComboBox::from_id_salt("gb-chat-privacy-view-once")
             .selected_text(vo_label)
             .width(160.0)
             .show_ui(ui, |ui| {
                 for (val, lbl) in [
-                    (None, "Inherit global"),
-                    (Some(true), "Always preserve"),
-                    (Some(false), "Do not preserve"),
+                    (None, gettext(locale, "Inherit global")),
+                    (
+                        Some(crate::gb::ViewOnceMode::Preserve),
+                        gettext(locale, "Always preserve"),
+                    ),
+                    (
+                        Some(crate::gb::ViewOnceMode::StrictOnce),
+                        gettext(locale, "View once only"),
+                    ),
+                    (
+                        Some(crate::gb::ViewOnceMode::PhoneOnly),
+                        gettext(locale, "Phone only"),
+                    ),
                 ] {
-                    if ui
-                        .selectable_label(draft.hide_view_once == val, gettext(locale, lbl))
-                        .clicked()
-                    {
-                        draft.hide_view_once = val;
+                    if ui.selectable_label(current_override == val, lbl).clicked() {
+                        draft.set_view_once_mode(val);
                     }
                 }
             });
