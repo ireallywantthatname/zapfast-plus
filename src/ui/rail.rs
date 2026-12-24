@@ -224,7 +224,9 @@ pub fn show(app: &mut App, ui: &mut egui::Ui, hidden: bool) {
                 0.0
             };
         let height = ui.available_height().max(minimum);
-        egui::ScrollArea::vertical()
+        let pane = crate::app::ScrollPane::Rail;
+        let carried = app.scroll_route.take(pane);
+        let output = egui::ScrollArea::vertical()
             .id_salt("navigation-rail")
             .auto_shrink([false, false])
             .min_scrolled_height(0.0)
@@ -260,6 +262,13 @@ pub fn show(app: &mut App, ui: &mut egui::Ui, hidden: bool) {
                             ui.spacing_mut().item_spacing.y = row_gap;
                             super::chats::compact_list(app, ui);
                         },
+                    );
+                }
+                // Apply this after the nested chat list, which consumes pending deltas.
+                if carried != 0.0 {
+                    ui.scroll_with_delta_animation(
+                        vec2(0.0, carried),
+                        egui::style::ScrollAnimation::none(),
                     );
                 }
                 let rest = (ui.available_height() - foot).max(0.0);
@@ -390,6 +399,12 @@ pub fn show(app: &mut App, ui: &mut egui::Ui, hidden: bool) {
                     super::accounts::avatar_button(app, ui, AVATAR).tab_stop(Stop::Profile);
                 });
             });
+        // Register the outer rail after the avatars so a gesture starting on
+        // them scrolls chats, but a glide from the buttons stays on the rail
+        // even when the avatars pass under the pointer.
+        if minimum > output.inner_rect.height() {
+            app.scroll_route.place(pane, output.inner_rect);
+        }
     });
     let rect = response.response.rect;
     ui.ctx().data_mut(|data| data.insert_temp(rect_id(), rect));
