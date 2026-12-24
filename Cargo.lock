@@ -8974,7 +8974,7 @@ dependencies = [
 
 [[package]]
 name = "zapfast"
-version = "0.27.2"
+version = "0.27.3"
 dependencies = [
  "aes 0.9.3",
  "anyhow",
