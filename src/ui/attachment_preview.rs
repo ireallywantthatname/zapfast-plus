@@ -13,7 +13,7 @@ const TILE: f32 = 56.0;
 
 /// Keep each chat and account's file selection independent.
 fn selection_key(app: &App) -> egui::Id {
-    egui::Id::new(("attachment-review", &app.account().id, &app.open_chat))
+    egui::Id::unique(("attachment-review", &app.account().id, &app.open_chat))
 }
 
 /// Resolve the selected attachment by identity after additions and removals.
@@ -89,7 +89,7 @@ fn image(ui: &egui::Ui, staged: &mut Staged) -> Option<egui::Image<'static>> {
         }
         Pending::File(path) if Pending::is_picture_file(path) => {
             if let Some(preview) = &staged.preview {
-                let key = egui::Id::new(("pending-file-preview", staged.id));
+                let key = egui::Id::unique(("pending-file-preview", staged.id));
                 let handle = ui
                     .ctx()
                     .data(|data| data.get_temp::<egui::TextureHandle>(key))
@@ -179,7 +179,7 @@ pub fn bar(app: &mut App, ui: &mut egui::Ui) -> bool {
                                         let button = add_tile(ui, &palette);
                                         button.widget_info(|| {
                                             egui::WidgetInfo::labeled(
-                                                egui::WidgetType::Button,
+                                                egui::Role::Button,
                                                 true,
                                                 crate::i18n::gettext(locale, "Add attachments"),
                                             )
@@ -202,7 +202,7 @@ pub fn bar(app: &mut App, ui: &mut egui::Ui) -> bool {
                     palette.accent,
                     palette.accent_hover,
                     palette.on_accent,
-                    "Send",
+                    crate::i18n::gettext(app.locale, "Send").as_ref(),
                 )
                 .tab_stop(Stop::Send)
                 .clicked();
@@ -271,9 +271,7 @@ fn tile(
             crate::i18n::gettext(locale, "Attachment {}").replace("{}", &(index + 1).to_string())
         )
     };
-    response.widget_info(|| {
-        egui::WidgetInfo::selected(egui::WidgetType::Button, true, selected, &label)
-    });
+    response.widget_info(|| egui::WidgetInfo::selected(egui::Role::Button, true, selected, &label));
     if !ui.is_rect_visible(rect) {
         return (false, false);
     }
@@ -313,11 +311,15 @@ fn tile(
     if response.hovered() || response.has_focus() || selected {
         let close = Rect::from_min_size(rect.right_top() + vec2(-20.0, 0.0), Vec2::splat(20.0));
         let close_response = ui
-            .interact(close, ui.id().with(("unstage", item.id)), Sense::click())
+            .interact(
+                close,
+                ui.scope_id().with(("unstage", item.id)),
+                Sense::click(),
+            )
             .tab_stop(Stop::ReviewRemove(index));
         close_response.widget_info(|| {
             egui::WidgetInfo::labeled(
-                egui::WidgetType::Button,
+                egui::Role::Button,
                 true,
                 crate::i18n::gettext(locale, "Remove attachment"),
             )
@@ -558,7 +560,7 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
             );
 
             let fit = if let Some(ref frame) = active_frame {
-                let fsize = frame.size_vec2();
+                let fsize = frame.resolution_vec2();
                 let scale = (media_rect.width() / fsize.x.max(1.0))
                     .min(media_rect.height() / fsize.y.max(1.0));
                 let fit = Rect::from_center_size(media_rect.center(), fsize * scale);
@@ -570,7 +572,7 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
                 );
                 fit
             } else if let Some(ref tex) = poster {
-                let fsize = tex.size_vec2();
+                let fsize = tex.resolution_vec2();
                 let scale = (media_rect.width() / fsize.x.max(1.0))
                     .min(media_rect.height() / fsize.y.max(1.0));
                 let fit = Rect::from_center_size(media_rect.center(), fsize * scale);
@@ -597,7 +599,7 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
             let hit = ui
                 .interact(
                     click_rect,
-                    ui.id().with(("pending-video-hit", target)),
+                    ui.scope_id().with(("pending-video-hit", target)),
                     Sense::click(),
                 )
                 .on_hover_cursor(egui::CursorIcon::PointingHand);
@@ -643,7 +645,7 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
                         locale,
                         accent: palette.accent,
                         expanded: true,
-                        show_window_button: false,
+                        window: false,
                     },
                     &video_key,
                     vpath,
@@ -689,10 +691,7 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
         } else if matches!(item.item, Pending::Picture { .. })
             || matches!(&item.item, Pending::File(path) if Pending::is_picture_file(path))
         {
-            ui.put(
-                Rect::from_center_size(rect.center(), Vec2::splat(24.0)),
-                egui::Spinner::new(),
-            );
+            theme::paint_spinner(ui, rect, 24.0, palette.secondary);
         } else {
             let mut body = ui.new_child(
                 egui::UiBuilder::new()
@@ -755,7 +754,7 @@ struct VideoPosterState {
 }
 
 fn video_poster(ctx: &egui::Context, path: &std::path::Path) -> Option<egui::TextureHandle> {
-    let key = egui::Id::new("attachment-review-video-poster");
+    let key = egui::Id::unique("attachment-review-video-poster");
     let mut state = ctx.data(|data| data.get_temp::<VideoPosterState>(key));
     if let Some(ref mut current) = state
         && current.path == path
@@ -819,7 +818,7 @@ struct FileSize {
 }
 
 fn file_size(ctx: &egui::Context, path: &std::path::Path) -> Option<u64> {
-    let key = egui::Id::new("attachment-review-file-size");
+    let key = egui::Id::unique("attachment-review-file-size");
     let current = ctx.data(|data| data.get_temp::<FileSize>(key));
     if let Some(current) = current.filter(|current| current.path == path) {
         return current.size.get().copied().flatten();
