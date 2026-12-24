@@ -955,13 +955,12 @@ pub enum Content {
     /// media. Linked devices receive a placeholder that never fills in.
     PhoneOnly {
         view_once: bool,
-        /// A live location, which WhatsApp shows only on the phone.
         #[serde(default)]
         live_location: bool,
-        /// What a view-once message holds, when it arrived as media this
-        /// device may not open rather than as a bare placeholder.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         once: Option<OnceMedia>,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        opened: bool,
     },
     /// A call in this chat, where it falls among the messages, as WhatsApp
     /// shows it. `from_me` on the message says who placed it. Entries ZapFast
@@ -1548,6 +1547,22 @@ impl Content {
                 ..
             } => "Live location".to_owned(),
             Self::PhoneOnly {
+                opened: true,
+                once: Some(kind),
+                ..
+            } => match kind {
+                OnceMedia::Photo => "View once photo (opened)",
+                OnceMedia::Video => "View once video (opened)",
+                OnceMedia::Voice => "View once voice message (opened)",
+                OnceMedia::Audio => "View once audio (opened)",
+            }
+            .to_owned(),
+            Self::PhoneOnly {
+                view_once: true,
+                opened: true,
+                ..
+            } => "View once message (opened)".to_owned(),
+            Self::PhoneOnly {
                 once: Some(kind), ..
             } => match kind {
                 OnceMedia::Photo => "View once photo",
@@ -1590,9 +1605,19 @@ impl Content {
         matches!(self, Self::Unsupported { .. } | Self::PhoneOnly { .. })
     }
 
-    /// Whether this message holds preserved media sent with WhatsApp's view-once flag.
     pub fn is_view_once_media(&self) -> bool {
         self.media().is_some_and(|media| media.view_once)
+    }
+
+    pub fn is_opened_view_once(&self) -> bool {
+        matches!(
+            self,
+            Self::PhoneOnly {
+                view_once: true,
+                opened: true,
+                ..
+            }
+        )
     }
 
     pub fn media(&self) -> Option<&Media> {
@@ -3995,8 +4020,11 @@ pub enum Action {
         chat: ChatId,
         message: String,
     },
-    /// Hides a previously revealed view-once media bubble back behind its mask.
     GbHideViewOnce {
+        chat: ChatId,
+        message: String,
+    },
+    GbConsumeViewOnce {
         chat: ChatId,
         message: String,
     },
@@ -5082,6 +5110,7 @@ mod tests {
                     view_once: true,
                     live_location: false,
                     once: None,
+                    opened: false,
                 },
             ),
             row("plain", 15, Content::text("no link here")),
@@ -5238,6 +5267,29 @@ mod tests {
             note: false,
         };
         assert_eq!(vo_video.summary(), "View once video");
+
+        let legacy_phone_only: Content =
+            serde_json::from_str(r#"{"kind":"phoneonly","view_once":true,"once":"photo"}"#)
+                .unwrap();
+        assert!(!legacy_phone_only.is_opened_view_once());
+        assert!(
+            !serde_json::to_string(&legacy_phone_only)
+                .unwrap()
+                .contains("opened")
+        );
+
+        let opened = Content::PhoneOnly {
+            view_once: true,
+            live_location: false,
+            once: Some(OnceMedia::Photo),
+            opened: true,
+        };
+        assert!(opened.is_opened_view_once());
+        assert_eq!(opened.summary(), "View once photo (opened)");
+        let opened_rt: Content =
+            serde_json::from_str(&serde_json::to_string(&opened).unwrap()).unwrap();
+        assert_eq!(opened_rt, opened);
+        assert!(opened_rt.is_opened_view_once());
         let vo_voice = Content::Audio {
             media: vo_media.clone(),
             seconds: Some(12),

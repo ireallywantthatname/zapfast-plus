@@ -548,10 +548,14 @@ fn message_keys(app: &mut App, ctx: &egui::Context, chat: &str, id: &str) -> Vec
         } else if take_plain(input, Key::E) {
             actions.push(view::open_reaction_picker_action(chat, id, true));
         } else if take_plain(input, Key::C) {
-            let names = |mention: &str| app.mention_name(mention);
-            actions.extend(view::copy_key_action(message, &names));
+            if !app.is_strict_view_once_message(chat, id) {
+                let names = |mention: &str| app.mention_name(mention);
+                actions.extend(view::copy_key_action(message, &names));
+            }
         } else if take_plain(input, Key::F) {
-            if crate::app::can_select(&message.content) {
+            if crate::app::can_select(&message.content)
+                && !app.is_strict_view_once_message(chat, id)
+            {
                 actions.push(view::forward_action(chat, id));
             }
         } else if take_delete(input, Modifiers::SHIFT) {
@@ -738,7 +742,11 @@ fn preview_keys(app: &mut App, ctx: &egui::Context) {
         // The header leaves the copy action out while a clip is on screen, so
         // the shortcut does the same: copying a clip would decode a video as an
         // image and fail.
+        let strict_view_once = app.image_preview.as_ref().is_some_and(|preview| {
+            app.is_strict_view_once_message(preview.chat(), preview.message())
+        });
         if copy_shortcut
+            && !strict_view_once
             && let Some(preview) = &app.image_preview
             && let Some(path) = preview.path()
             && !preview.shows_video(&app.viewer_media)
@@ -772,6 +780,9 @@ fn preview_keys(app: &mut App, ctx: &egui::Context) {
                         | Action::ImageActualSize
                 )
             });
+        }
+        if strict_view_once {
+            event_actions.retain(|action| !matches!(action, Action::ViewerStep(_)));
         }
         actions.extend(event_actions);
         input

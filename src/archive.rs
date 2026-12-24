@@ -1776,6 +1776,28 @@ impl Archive {
             }
             return Ok(());
         }
+        if let Some(opened_copy) = copies.iter().find(|copy| {
+            copy.content
+                .as_ref()
+                .is_some_and(Content::is_opened_view_once)
+        }) {
+            if !kept.is_opened_view_once()
+                && let Some(opened_content) = &opened_copy.content
+            {
+                self.connection.execute(
+                    "UPDATE messages SET content = ?3, raw = NULL, thumbnail = NULL WHERE chat = ?1 AND id = ?2",
+                    params![
+                        chat,
+                        id,
+                        serde_json::to_string(opened_content).unwrap_or_default()
+                    ],
+                )?;
+            }
+            return Ok(());
+        }
+        if kept.is_opened_view_once() {
+            return Ok(());
+        }
         let real = if replaceable(kept) {
             copies.iter().find(|copy| {
                 copy.content
@@ -1786,6 +1808,7 @@ impl Archive {
             kept,
             Content::PhoneOnly {
                 view_once: true,
+                opened: false,
                 ..
             }
         ) {
@@ -2307,7 +2330,8 @@ impl Archive {
         let mut statement = self.connection.prepare(
             "SELECT chat, id, raw FROM messages WHERE raw IS NOT NULL AND from_me = 0 AND json_valid(content)
              AND json_extract(content, '$.kind') = 'phoneonly'
-             AND json_extract(content, '$.view_once') = 1",
+             AND json_extract(content, '$.view_once') = 1
+             AND COALESCE(json_extract(content, '$.opened'), 0) = 0",
         )?;
         let rows = statement.query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))?;
         rows.collect()
@@ -3017,6 +3041,34 @@ impl Archive {
             )?;
         }
         Ok(ids)
+    }
+
+    pub fn consume_view_once(
+        &self,
+        chat: &str,
+        id: &str,
+    ) -> Result<Option<(Content, Option<PathBuf>)>> {
+        let Some(existing) = self.message(chat, id)? else {
+            return Ok(None);
+        };
+        if !existing.content.is_view_once_media() {
+            return Ok(None);
+        }
+        let path = existing
+            .content
+            .media()
+            .and_then(|media| media.path.clone());
+        let consumed = Content::PhoneOnly {
+            view_once: true,
+            live_location: false,
+            once: crate::model::OnceMedia::of(&existing.content),
+            opened: true,
+        };
+        self.connection.execute(
+            "UPDATE messages SET content = ?3, raw = NULL, thumbnail = NULL WHERE chat = ?1 AND id = ?2",
+            params![chat, id, serde_json::to_string(&consumed).unwrap_or_default()],
+        )?;
+        Ok(Some((consumed, path)))
     }
 
     pub fn set_content(
@@ -6601,6 +6653,7 @@ pub(crate) mod tests {
             view_once: true,
             live_location: false,
             once: None,
+            opened: false,
         };
         let archive = both_copies(|row, chat| {
             row.content = if chat == "9@lid" {
@@ -6641,6 +6694,7 @@ pub(crate) mod tests {
             view_once: true,
             live_location: false,
             once: Some(crate::model::OnceMedia::Photo),
+            opened: false,
         };
         let preserved = Content::Image {
             motion: None,
@@ -6685,6 +6739,7 @@ pub(crate) mod tests {
             view_once: true,
             live_location: false,
             once: Some(crate::model::OnceMedia::Photo),
+            opened: false,
         };
         archive
             .insert_message(&vo_with_raw, Some(b"proto-bytes"))
@@ -6695,6 +6750,7 @@ pub(crate) mod tests {
             view_once: true,
             live_location: false,
             once: None,
+            opened: false,
         };
         archive.insert_message(&vo_without_raw, None).unwrap();
 
@@ -6703,6 +6759,7 @@ pub(crate) mod tests {
             view_once: false,
             live_location: false,
             once: None,
+            opened: false,
         };
         archive
             .insert_message(&non_vo_phone_only, Some(b"other"))
@@ -6713,6 +6770,7 @@ pub(crate) mod tests {
             view_once: true,
             live_location: false,
             once: Some(crate::model::OnceMedia::Photo),
+            opened: false,
         };
         archive
             .insert_message(&own_vo_with_raw, Some(b"own-proto"))
@@ -6726,6 +6784,63 @@ pub(crate) mod tests {
                 "vo-raw".to_owned(),
                 b"proto-bytes".to_vec()
             )]
+        );
+    }
+
+    #[test]
+    fn consume_view_once_clears_raw_and_thumbnail_and_prevents_upgrade() {
+        let archive = Archive::in_memory().unwrap();
+        let chat = "1@s.whatsapp.net";
+        archive.ensure_chat(chat, "Ada").unwrap();
+
+        let mut row = message(chat, "strict-1", 10, false);
+        row.thumbnail = Some(vec![1, 2, 3]);
+        row.content = Content::Image {
+            caption: None,
+            motion: None,
+            media: crate::model::Media {
+                view_once: true,
+                mime: "image/jpeg".into(),
+                size: 42,
+                width: Some(10),
+                height: Some(10),
+                album: None,
+                path: Some(PathBuf::from("/cache/.zf-once-strict.jpg")),
+                state: crate::model::MediaState::Idle,
+            },
+        };
+        archive.insert_message(&row, Some(b"raw-vo-bytes")).unwrap();
+
+        let (consumed, old_path) = archive
+            .consume_view_once(chat, "strict-1")
+            .unwrap()
+            .expect("consumed");
+        assert_eq!(old_path, Some(PathBuf::from("/cache/.zf-once-strict.jpg")));
+        assert!(consumed.is_opened_view_once());
+
+        let stored = archive.message(chat, "strict-1").unwrap().unwrap();
+        assert_eq!(
+            stored.content,
+            Content::PhoneOnly {
+                view_once: true,
+                live_location: false,
+                once: Some(crate::model::OnceMedia::Photo),
+                opened: true,
+            }
+        );
+        assert!(stored.thumbnail.is_none());
+        assert!(archive.raw(chat, "strict-1").unwrap().is_none());
+        assert!(
+            archive
+                .view_once_placeholders_with_raw()
+                .unwrap()
+                .is_empty()
+        );
+        assert!(
+            archive
+                .consume_view_once(chat, "strict-1")
+                .unwrap()
+                .is_none()
         );
     }
 
@@ -7370,6 +7485,7 @@ mod media_path_tests {
                     view_once: true,
                     live_location: false,
                     once: None,
+                    opened: false,
                 },
             ),
             (chat, "plain", 15, Content::text("nothing to open. really")),

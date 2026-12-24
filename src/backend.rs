@@ -594,6 +594,12 @@ pub enum Command {
         sender: String,
         receipts: bool,
     },
+    ConsumeViewOnce {
+        chat: ChatId,
+        message: String,
+        sender: String,
+        send_receipt: bool,
+    },
     /// Sends a WebP sticker.
     SendSticker {
         chat: ChatId,

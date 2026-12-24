@@ -418,6 +418,7 @@ mod tests {
             view_once: true,
             live_location: false,
             once: None,
+            opened: false,
         };
         archive
             .insert_message(&once, Some(b"never export raw view-once keys"))

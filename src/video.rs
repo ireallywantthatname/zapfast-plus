@@ -94,8 +94,8 @@ impl Status {
 /// Something the app has to act on after [`Player::poll`].
 #[derive(Debug, PartialEq, Eq)]
 pub enum Notice {
-    /// ZapFast cannot decode this video, so it should open in the system player.
     Unsupported(PathBuf),
+    Finished(String),
 }
 
 /// What the decoder thread hands to the interface thread.
@@ -1149,10 +1149,10 @@ impl Player {
             && sound.is_none()
             && position >= session.total;
         if finished {
-            // Back to the poster, ready to play again.
+            let message = session.message.clone();
             self.session = None;
             ctx.request_repaint();
-            return None;
+            return Some(Notice::Finished(message));
         }
         let next = session
             .queue
@@ -2146,7 +2146,12 @@ mod tests {
                 "never finished"
             );
             player.saw("clip");
-            assert_eq!(player.poll(&ctx), None);
+            let notice = player.poll(&ctx);
+            if player.message().is_none() {
+                assert_eq!(notice, Some(Notice::Finished("clip".into())));
+            } else {
+                assert_eq!(notice, None);
+            }
             if let Some(status) = player.status("clip")
                 && status.state == State::Playing
             {

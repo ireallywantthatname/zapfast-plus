@@ -1449,13 +1449,7 @@ pub async fn run(
     worker.backfill_media_albums();
     worker.backfill_video_notes();
     worker.backfill_view_once();
-    if worker.gb.preserve_view_once
-        || worker
-            .gb
-            .chat_privacy
-            .values()
-            .any(|ov| ov.hide_view_once == Some(true) || ov.ghost_mode)
-    {
+    if worker.gb.any_receives_view_once() {
         worker.upgrade_archived_view_once();
     }
     worker.backfill_motion_photos();
@@ -3177,6 +3171,8 @@ impl Worker {
     /// Hands the chat's viewer album to the interface, centred on `around`
     /// when the viewer opened on a message rather than on the newest page.
     fn emit_chat_media(&mut self, chat: ChatId, around: Option<String>) {
+        let canonical = self.canonical_str(&chat);
+        let strict_vo = self.gb.strict_view_once_for(&canonical);
         let page = match around.as_deref() {
             Some(message) => {
                 self.archive
@@ -3187,11 +3183,16 @@ impl Worker {
                 .gallery_media(&chat, crate::archive::GALLERY_PAGE),
         };
         match page {
-            Ok(items) => self.emit(Event::ChatMedia {
-                chat,
-                around,
-                items,
-            }),
+            Ok(mut items) => {
+                if strict_vo {
+                    items.retain(|item| !item.view_once);
+                }
+                self.emit(Event::ChatMedia {
+                    chat,
+                    around,
+                    items,
+                });
+            }
             Err(error) => self.emit(Event::Error(error.to_string())),
         }
     }
@@ -3721,7 +3722,7 @@ impl Worker {
             let canonical = self.canonical_str(&chat);
             let Some(mut content) = classify_with_options(
                 &message,
-                self.gb.preserve_view_once_for(&canonical) && !existing.from_me,
+                self.gb.receives_view_once_for(&canonical) && !existing.from_me,
             ) else {
                 continue;
             };
@@ -3806,7 +3807,7 @@ impl Worker {
     /// download, into the view-once placeholder. Only rows without a local
     /// file change, and only their content: an edit flag stays as it was.
     fn backfill_view_once(&mut self) {
-        if self.gb.preserve_view_once {
+        if self.gb.any_receives_view_once() {
             return;
         }
         const KEY: &str = "view_once_media";
@@ -3866,7 +3867,7 @@ impl Worker {
         let mut updated = 0;
         for (chat, id, raw) in rows {
             let canonical = self.canonical_str(&chat);
-            if !self.gb.preserve_view_once_for(&canonical) {
+            if !self.gb.receives_view_once_for(&canonical) {
                 continue;
             }
             let Ok(message) = wa::Message::decode_from_slice(&raw) else {
@@ -6424,6 +6425,7 @@ impl Worker {
                             let _ = self.archive.mark_read_to(&chat, id);
                             if played {
                                 self.store_played(&chat, id);
+                                self.consume_strict_view_once_if_remote_played(&chat, id);
                             }
                         }
                         // Offline, messages are filed in batches after their
@@ -7006,7 +7008,7 @@ impl Worker {
                     if let Some(edited) = protocol.edited_message.as_option()
                         && let Some(mut content) = classify_with_options(
                             edited,
-                            self.gb.preserve_view_once_for(&canonical),
+                            self.gb.receives_view_once_for(&canonical),
                         )
                     {
                         let mentions =
@@ -7071,8 +7073,8 @@ impl Worker {
             return;
         }
         let canonical_chat = self.canonical_str(&chat);
-        let preserve_view_once = self.gb.preserve_view_once_for(&canonical_chat);
-        let Some(mut content) = classify_with_options(message, preserve_view_once) else {
+        let allow_view_once = self.gb.receives_view_once_for(&canonical_chat);
+        let Some(mut content) = classify_with_options(message, allow_view_once) else {
             return;
         };
         if let Content::PhoneOnly { live_location, .. } = &mut content
@@ -7130,6 +7132,15 @@ impl Worker {
                 Err(_) => false,
             };
         let id = row.id.clone();
+        if self
+            .archive
+            .message(&chat, &id)
+            .ok()
+            .flatten()
+            .is_some_and(|stored| stored.content.is_opened_view_once())
+        {
+            return;
+        }
         self.archive_list_message(
             list,
             row,
@@ -7138,7 +7149,7 @@ impl Worker {
             poll_baseline,
         );
         if !from_me
-            && preserve_view_once
+            && allow_view_once
             && self.client.is_some()
             && self
                 .archive
@@ -7447,6 +7458,7 @@ impl Worker {
         }
         if read == Some(true) {
             self.store_played(chat, id);
+            self.consume_strict_view_once_if_remote_played(chat, id);
         }
         for waiting in self.early.take_reactions(chat, id) {
             // The sender's privacy id may have been mapped since.
@@ -7463,6 +7475,66 @@ impl Worker {
             Ok(true) => self.emit_message(chat, id),
             Ok(false) => {}
             Err(error) => log::warn!("could not store a played voice message: {error}"),
+        }
+    }
+
+    fn consume_view_once(
+        &mut self,
+        chat: ChatId,
+        message: String,
+        sender: String,
+        send_receipt: bool,
+    ) {
+        let old = self.archive.message(&chat, &message).ok().flatten();
+        match self.archive.consume_view_once(&chat, &message) {
+            Ok(Some((consumed, path))) => {
+                if let Some(path) = path {
+                    let _ = std::fs::remove_file(&path);
+                }
+                self.store_played(&chat, &message);
+                let canonical = self.canonical_str(&chat);
+                if send_receipt
+                    && !self.gb.hide_blue_ticks_for(&canonical)
+                    && !self.gb.read_receipts_on_reply
+                {
+                    self.mark_played(chat.clone(), message.clone(), sender);
+                }
+                self.emit_message(&chat, &message);
+                self.emit_chat(&chat);
+                self.media_changed(
+                    &chat,
+                    old.as_ref().map(|existing| &existing.content),
+                    Some(&consumed),
+                );
+            }
+            Ok(None) => {}
+            Err(error) => log::warn!("could not consume view-once message: {error}"),
+        }
+    }
+
+    fn consume_strict_view_once_if_remote_played(&mut self, chat: &str, id: &str) {
+        let canonical = self.canonical_str(chat);
+        if !self.gb.strict_view_once_for(&canonical) {
+            return;
+        }
+        let old = self.archive.message(chat, id).ok().flatten();
+        if old
+            .as_ref()
+            .is_none_or(|row| row.from_me || !row.content.is_view_once_media())
+        {
+            return;
+        }
+        if let Ok(Some((consumed, path))) = self.archive.consume_view_once(chat, id) {
+            if let Some(path) = path {
+                let _ = std::fs::remove_file(&path);
+            }
+            self.emit_message(chat, id);
+            self.emit_chat(chat);
+            self.media_changed(
+                chat,
+                old.as_ref().map(|existing| &existing.content),
+                Some(&consumed),
+            );
         }
     }
 
@@ -7687,19 +7759,20 @@ impl Worker {
                     view_once: false,
                     live_location: true,
                     once: None,
+                    opened: false,
                 },
-                // The phone never shares these with linked devices, so do not
-                // suggest that the message is still on its way.
                 wa_events::UnavailableType::ViewOnce => Content::PhoneOnly {
                     view_once: true,
                     live_location: false,
                     once: None,
+                    opened: false,
                 },
                 wa_events::UnavailableType::Hosted | wa_events::UnavailableType::Bot => {
                     Content::PhoneOnly {
                         view_once: false,
                         live_location: false,
                         once: None,
+                        opened: false,
                     }
                 }
                 _ => Content::Unsupported {
@@ -8011,9 +8084,9 @@ impl Worker {
             }
         }
         let compressed = lazy.compressed_bytes().clone();
-        let preserve_view_once = self.gb.preserve_view_once;
+        let allow_view_once = self.gb.any_receives_view_once();
         let parsed = tokio::task::spawn_blocking(move || {
-            parse_history_with_options(&compressed, preserve_view_once)
+            parse_history_with_options(&compressed, allow_view_once)
         })
         .await;
         match parsed {
@@ -8077,7 +8150,7 @@ impl Worker {
     ) -> Vec<(ChatId, usize, Option<bool>)> {
         let (filed, view_once_downloads) =
             self.in_one_commit(|worker| worker.file_history(parsed, metadata));
-        if self.gb.preserve_view_once && self.client.is_some() {
+        if self.gb.any_receives_view_once() && self.client.is_some() {
             for (chat, id) in view_once_downloads {
                 self.download_media(chat, id, None, false);
             }
@@ -8293,8 +8366,9 @@ impl Worker {
                         unopened += 1;
                         continue;
                     };
-                    let preserve_row_view_once = self.gb.preserve_view_once && !message.from_me;
-                    if !fill_from_edit(&mut message, &body, secret, preserve_row_view_once) {
+                    let allow_row_view_once =
+                        self.gb.receives_view_once_for(&id) && !message.from_me;
+                    if !fill_from_edit(&mut message, &body, secret, allow_row_view_once) {
                         unopened += 1;
                         continue;
                     }
@@ -8428,6 +8502,7 @@ impl Worker {
                     // or already-preserved view-once media.
                     if (existing.edited && !row.edited)
                         || matches!(existing.content, Content::Revoked)
+                        || existing.content.is_opened_view_once()
                         || (existing.content.is_view_once_media()
                             && !row.content.is_view_once_media())
                     {
@@ -8442,6 +8517,7 @@ impl Worker {
                         existing.content,
                         Content::PhoneOnly {
                             view_once: true,
+                            opened: false,
                             ..
                         }
                     ) && row.content.is_view_once_media();
@@ -8465,7 +8541,7 @@ impl Worker {
                     if live_location_changed || status_advanced || view_once_upgraded {
                         self.emit_message(&id, &row.id);
                     }
-                    if self.gb.preserve_view_once
+                    if self.gb.receives_view_once_for(&id)
                         && row.content.is_view_once_media()
                         && row
                             .content
@@ -10262,6 +10338,14 @@ impl Worker {
                     self.mark_played(chat, message, sender);
                 }
             }
+            Command::ConsumeViewOnce {
+                chat,
+                message,
+                sender,
+                send_receipt,
+            } => {
+                self.consume_view_once(chat, message, sender, send_receipt);
+            }
             Command::SendGif { chat, gif, quoting } => self.send_gif(chat, gif, quoting),
             Command::SearchGifs {
                 query,
@@ -10628,12 +10712,18 @@ impl Worker {
             Command::SetGbConfig(cfg) => {
                 let prev_passive = self.gb_passive_presence();
                 let prev_ghost_sync = self.ghost_sync_active();
-                let prev_preserve_view_once = self.gb.preserve_view_once;
+                let prev_receives_view_once =
+                    self.gb.effective_view_once_mode() != crate::gb::ViewOnceMode::PhoneOnly;
                 let prev_chat_vo: HashSet<ChatId> = self
                     .gb
                     .chat_privacy
                     .iter()
-                    .filter(|(_, ov)| ov.hide_view_once == Some(true) || ov.ghost_mode)
+                    .filter(|(_, ov)| {
+                        ov.ghost_mode
+                            || ov
+                                .effective_view_once_mode()
+                                .is_some_and(|mode| mode != crate::gb::ViewOnceMode::PhoneOnly)
+                    })
                     .map(|(chat, _)| chat.clone())
                     .collect();
                 let prev_android_pairing = self.gb.view_once_android_pairing;
@@ -10644,12 +10734,16 @@ impl Worker {
                 self.gb = cfg;
                 self.normalize_gb_keys();
                 self.sync_call_intercept_rules();
-                let newly_preserved_chat = self.gb.chat_privacy.iter().any(|(chat, ov)| {
-                    (ov.hide_view_once == Some(true) || ov.ghost_mode)
+                let now_receives_view_once =
+                    self.gb.effective_view_once_mode() != crate::gb::ViewOnceMode::PhoneOnly;
+                let newly_enabled_chat = self.gb.chat_privacy.iter().any(|(chat, ov)| {
+                    (ov.ghost_mode
+                        || ov
+                            .effective_view_once_mode()
+                            .is_some_and(|mode| mode != crate::gb::ViewOnceMode::PhoneOnly))
                         && !prev_chat_vo.contains(chat)
                 });
-                if (!prev_preserve_view_once && self.gb.preserve_view_once) || newly_preserved_chat
-                {
+                if (!prev_receives_view_once && now_receives_view_once) || newly_enabled_chat {
                     self.upgrade_archived_view_once();
                 }
                 if !prev_dnd && self.gb.dnd_mode {
@@ -14045,8 +14139,13 @@ impl Worker {
         if self.withhold(WithheldPage::Media(chat.clone(), request)) {
             return;
         }
+        let canonical = self.canonical_str(&chat);
+        let strict_vo = self.gb.strict_view_once_for(&canonical);
         let result = match self.archive.media_docs_links(&chat, MEDIA_LIST_LIMIT + 1) {
             Ok(mut rows) => {
+                if strict_vo {
+                    rows.retain(|row| !row.content.is_view_once_media());
+                }
                 for row in &mut rows {
                     self.polish(row);
                 }
@@ -17065,6 +17164,7 @@ fn classify_with_options(message: &wa::Message, preserve_view_once: bool) -> Opt
             view_once: true,
             live_location: false,
             once: Some(kind),
+            opened: false,
         });
     }
     Some(content)
@@ -17293,6 +17393,7 @@ fn classify_base(base: &wa::Message) -> Option<Content> {
             view_once: false,
             live_location: false,
             once: None,
+            opened: false,
         });
     }
     if let Some(reply) = base.rich_response_message.as_option() {
@@ -18969,6 +19070,7 @@ async fn file_outbound_attachment(
             view_once: true,
             live_location: false,
             once: Some(once),
+            opened: false,
         };
         None
     } else {
@@ -19393,6 +19495,7 @@ fn parse_conversation_with_options(
                     view_once: true,
                     live_location: false,
                     once: Some(kind),
+                    opened: false,
                 };
             }
         }
@@ -21225,6 +21328,7 @@ mod tests {
                     view_once: false,
                     live_location: true,
                     once: None,
+                    opened: false,
                 },
                 "{id}"
             );
@@ -21491,6 +21595,7 @@ mod tests {
                 view_once: false,
                 live_location: false,
                 once: None,
+                opened: false,
             }
         );
     }
@@ -21594,6 +21699,7 @@ mod tests {
                 view_once: false,
                 live_location: true,
                 once: None,
+                opened: false,
             }
         );
         let (message, _) = live_position("unreadable", now, 1, 45.0, None);
@@ -22613,6 +22719,7 @@ mod tests {
                     view_once: true,
                     live_location: false,
                     once: None,
+                    opened: false,
                 }),
             ),
             (
@@ -22622,6 +22729,7 @@ mod tests {
                     view_once: false,
                     live_location: false,
                     once: None,
+                    opened: false,
                 }),
             ),
             ("later", wa_events::UnavailableType::Unknown, None),
@@ -22681,6 +22789,7 @@ mod tests {
                 view_once: true,
                 live_location: false,
                 once: Some(kind),
+                opened: false,
             })
         };
         let wrapped = [
@@ -23416,6 +23525,7 @@ mod tests {
                 view_once: true,
                 live_location: false,
                 once: Some(crate::model::OnceMedia::Photo),
+                opened: false,
             })
         );
         let preserved = classify_with_options(&outer, true).expect("preserved nested photo");
@@ -23446,6 +23556,7 @@ mod tests {
                 view_once: true,
                 live_location: false,
                 once: Some(crate::model::OnceMedia::Video),
+                opened: false,
             })
         );
         let preserved_ptv = classify_with_options(&ptv, true).expect("preserved ptv");
@@ -23518,6 +23629,7 @@ mod tests {
                 view_once: true,
                 live_location: false,
                 once: Some(crate::model::OnceMedia::Photo),
+                opened: false,
             })
         );
         // `url`-only without `direct_path` or `static_url` is rejected by whatsapp-rust download.
@@ -23537,6 +23649,7 @@ mod tests {
                 view_once: true,
                 live_location: false,
                 once: Some(crate::model::OnceMedia::Photo),
+                opened: false,
             })
         );
         // Missing `file_enc_sha256` with `direct_path` also fails download metadata validation.
@@ -23555,6 +23668,7 @@ mod tests {
                 view_once: true,
                 live_location: false,
                 once: Some(crate::model::OnceMedia::Photo),
+                opened: false,
             })
         );
 
@@ -23696,6 +23810,127 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn strict_view_once_filters_gallery_deletes_cache_and_syncs_remote_played() {
+        let (mut worker, events, _commands, _wa) = receipt_tests::worker();
+        let cfg = crate::gb::GbWorkerConfig {
+            view_once_mode: Some(crate::gb::ViewOnceMode::StrictOnce),
+            ..Default::default()
+        };
+        worker.handle_command(Command::SetGbConfig(cfg)).await;
+
+        let chat = "300@s.whatsapp.net";
+        worker.archive.ensure_chat(chat, "StrictPeer").unwrap();
+        let cache_dir = worker.dirs.media_cache_dir();
+        std::fs::create_dir_all(&cache_dir).unwrap();
+        let file = cache_dir.join(".zf-once-strict-1.jpg");
+        std::fs::write(&file, b"sealed-bytes").unwrap();
+        let normal_file = cache_dir.join("normal-1.jpg");
+        std::fs::write(&normal_file, b"normal-bytes").unwrap();
+
+        let make_photo = |id: &str, ts: i64, path: PathBuf, view_once: bool| Message {
+            id: id.into(),
+            chat: chat.into(),
+            sender: chat.into(),
+            sender_name: None,
+            from_me: false,
+            timestamp: ts,
+            content: Content::Image {
+                caption: None,
+                motion: None,
+                media: Media {
+                    view_once,
+                    mime: "image/jpeg".into(),
+                    size: 12,
+                    width: Some(10),
+                    height: Some(10),
+                    album: None,
+                    path: Some(path),
+                    state: crate::model::MediaState::Idle,
+                },
+            },
+            status: Delivery::None,
+            delivered_at: None,
+            read_at: None,
+            quoted: None,
+            reactions: Vec::new(),
+            history_order: None,
+            edited: false,
+            mentions: Vec::new(),
+            forwarded: false,
+            thumbnail: Some(vec![1, 2, 3]),
+        };
+        worker
+            .archive
+            .insert_message(
+                &make_photo("strict-1", 10, file.clone(), true),
+                Some(b"raw1"),
+            )
+            .unwrap();
+        worker
+            .archive
+            .insert_message(
+                &make_photo("normal-1", 11, normal_file.clone(), false),
+                Some(b"raw2"),
+            )
+            .unwrap();
+
+        while events.try_recv().is_ok() {}
+        worker.emit_chat_media(chat.into(), None);
+        let mut saw_gallery = false;
+        while let Ok(ev) = events.try_recv() {
+            if let Event::ChatMedia { items, .. } = ev {
+                saw_gallery = true;
+                assert_eq!(items.len(), 1);
+                assert_eq!(items[0].id, "normal-1");
+            }
+        }
+        assert!(saw_gallery);
+
+        worker.load_chat_media(chat.into(), 99);
+        let mut saw_shared = false;
+        while let Ok(ev) = events.try_recv() {
+            if let Event::ChatShared {
+                request: 99,
+                result: Ok(shared),
+            } = ev
+            {
+                saw_shared = true;
+                assert_eq!(shared.media.len(), 1);
+                assert_eq!(shared.media[0].id, "normal-1");
+            }
+        }
+        assert!(saw_shared);
+
+        worker
+            .handle_command(Command::ConsumeViewOnce {
+                chat: chat.into(),
+                message: "strict-1".into(),
+                sender: chat.into(),
+                send_receipt: false,
+            })
+            .await;
+        assert!(!file.exists());
+        let consumed = worker.archive.message(chat, "strict-1").unwrap().unwrap();
+        assert!(consumed.content.is_opened_view_once());
+        assert!(consumed.thumbnail.is_none());
+        assert!(worker.archive.raw(chat, "strict-1").unwrap().is_none());
+
+        let file2 = worker.dirs.media_cache_dir().join(".zf-once-strict-2.jpg");
+        std::fs::write(&file2, b"sealed-bytes-2").unwrap();
+        worker
+            .archive
+            .insert_message(
+                &make_photo("strict-2", 12, file2.clone(), true),
+                Some(b"raw3"),
+            )
+            .unwrap();
+        worker.consume_strict_view_once_if_remote_played(chat, "strict-2");
+        assert!(!file2.exists());
+        let consumed2 = worker.archive.message(chat, "strict-2").unwrap().unwrap();
+        assert!(consumed2.content.is_opened_view_once());
+    }
+
+    #[tokio::test]
     async fn outgoing_view_once_photos_preserve_wire_metadata_without_caching_the_photo() {
         let directory = tempfile::tempdir().unwrap();
         let store = whatsapp_rust::store::SqliteStore::open(
@@ -23767,6 +24002,7 @@ mod tests {
                         view_once: true,
                         live_location: false,
                         once: Some(crate::model::OnceMedia::Photo),
+                        opened: false,
                     }
                 );
                 assert!(row.thumbnail.is_none());
@@ -26262,6 +26498,7 @@ mod receipt_tests {
                 view_once: true,
                 live_location: false,
                 once: Some(crate::model::OnceMedia::Photo),
+                opened: false,
             }
         );
         assert!(matches!(stored("once-on-disk"), Content::Image { .. }));
@@ -30474,6 +30711,7 @@ mod receipt_tests {
                 view_once: true,
                 live_location: false,
                 once,
+                opened: false,
             };
             worker.archive.insert_message(&row, None).unwrap();
             let (context, shown) = worker.quote(PEER, Some(id)).unwrap().unwrap();
@@ -30504,6 +30742,7 @@ mod receipt_tests {
             view_once: false,
             live_location: false,
             once: None,
+            opened: false,
         };
         worker.archive.insert_message(&row, None).unwrap();
         assert_eq!(
