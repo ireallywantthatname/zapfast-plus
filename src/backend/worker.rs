@@ -2299,13 +2299,22 @@ struct DownloadManager {
     queue: VecDeque<QueuedDownload>,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CancelOutcome {
+    NotFound,
+    Active,
+    Queued,
+}
+
 impl DownloadManager {
     pub(super) fn contains(&self, key: &DownloadKey) -> bool {
-        self.active.contains_key(key)
-            || self
-                .queue
-                .iter()
-                .any(|item| (&item.chat, &item.id, item.card) == (&key.0, &key.1, key.2))
+        self.active.contains_key(key) || self.is_queued(key)
+    }
+
+    fn is_queued(&self, key: &DownloadKey) -> bool {
+        self.queue
+            .iter()
+            .any(|item| (&item.chat, &item.id, item.card) == (&key.0, &key.1, key.2))
     }
 
     #[cfg(test)]
@@ -2400,15 +2409,26 @@ impl DownloadManager {
     }
 
     /// Cancels an active download via its atomic flag or removes a queued download.
-    fn cancel(&mut self, key: &DownloadKey) -> bool {
+    fn cancel(&mut self, key: &DownloadKey) -> CancelOutcome {
         if let Some(active) = self.active.get(key) {
             active.cancel.store(true, Ordering::Release);
-            return true;
+            return CancelOutcome::Active;
         }
         let before = self.queue.len();
         self.queue
             .retain(|item| (&item.chat, &item.id, item.card) != (&key.0, &key.1, key.2));
-        self.queue.len() != before
+        if self.queue.len() != before {
+            CancelOutcome::Queued
+        } else {
+            CancelOutcome::NotFound
+        }
+    }
+
+    fn clear_on_logout(&mut self) {
+        for active in self.active.values() {
+            active.cancel.store(true, Ordering::Release);
+        }
+        self.queue.clear();
     }
 
     fn snapshot(&self) -> Vec<crate::gb::DownloadItemSnapshot> {
@@ -7001,6 +7021,8 @@ impl Worker {
         // later write its record into the archive this logout is about to clear.
         self.shutdown_call().await;
         self.edits.clear();
+        self.downloads.clear_on_logout();
+        self.sticker_downloads.clear();
         self.sticker_download_failed.clear();
         self.sticker_clicked.clear();
         self.sticker_retried.clear();
@@ -12000,10 +12022,16 @@ impl Worker {
                 message,
                 card,
             } => {
-                let key = (chat, message, card);
-                if self.downloads.cancel(&key) {
-                    self.pump_downloads();
-                    self.emit_downloads_snapshot();
+                let key = (chat.clone(), message.clone(), card);
+                match self.downloads.cancel(&key) {
+                    CancelOutcome::Active => {
+                        self.pump_downloads();
+                        self.emit_downloads_snapshot();
+                    }
+                    CancelOutcome::Queued => {
+                        self.cancel_queued_download(chat, message, card);
+                    }
+                    CancelOutcome::NotFound => {}
                 }
             }
             Command::PauseDownloads(paused) => {
@@ -14486,16 +14514,47 @@ impl Worker {
     /// no size limit and is prioritized ahead of automatic downloads; automatic
     /// downloads respect [`DownloadRules::paused`], [`DownloadRules::max_auto_bytes`],
     /// and [`DownloadRules::effective_max_concurrent`].
+    fn cancel_queued_download(&mut self, chat: ChatId, id: String, card: Option<usize>) {
+        let for_picker = if card.is_none() {
+            let key = (chat.clone(), id.clone());
+            let picker = self.sticker_downloads.remove(&key);
+            self.sticker_clicked.remove(&key);
+            self.sticker_retried.remove(&key);
+            if picker {
+                self.sticker_download_failed.insert(key);
+            }
+            picker
+        } else {
+            false
+        };
+        self.emit(Event::Media {
+            card,
+            chat,
+            message: id,
+            result: Err(failure_text(self.locale, DOWNLOAD_CANCELLED)),
+        });
+        if for_picker {
+            self.fetch_missing_stickers();
+            self.picker_sticker_settled(false);
+        }
+        self.pump_downloads();
+        self.emit_downloads_snapshot();
+    }
+
     fn download_media(&mut self, chat: ChatId, id: String, card: Option<usize>, manual: bool) {
         let key = (chat.clone(), id.clone(), card);
         if self.downloads.active.contains_key(&key) {
-            // A click while only the picker is fetching it: the picker's
-            // download skips the re-upload, so remember to ask if it fails.
             let sticker_key = (chat, id);
-            if card.is_none() && self.sticker_downloads.contains(&sticker_key) {
+            if manual && card.is_none() && self.sticker_downloads.contains(&sticker_key) {
                 self.sticker_clicked.insert(sticker_key);
             }
             return;
+        }
+        if manual && card.is_none() && self.downloads.is_queued(&key) {
+            let sticker_key = (chat.clone(), id.clone());
+            if self.sticker_downloads.contains(&sticker_key) {
+                self.sticker_clicked.insert(sticker_key);
+            }
         }
         let (name, size) = self
             .archive
@@ -14995,11 +15054,9 @@ impl Worker {
                     // Still wanted when the picker asks again after the pause.
                     self.sticker_clicked.insert(key);
                 }
-            } else if clicked {
-                // Asked for in its chat meanwhile: try again as that click,
-                // which may ask the phone to re-upload it.
+            } else if clicked && error != DOWNLOAD_CANCELLED {
                 self.sticker_retried.insert(key);
-                self.download(chat, id);
+                self.download_media(chat, id, None, true);
                 self.fetch_missing_stickers();
                 return;
             } else {
@@ -37712,6 +37769,91 @@ mod saved_download_tests {
         assert!(worker.downloads.is_empty() && worker.sticker_downloads.is_empty());
         assert!(commands.try_recv().is_err());
         assert!(file.path().is_file());
+    }
+
+    #[tokio::test]
+    async fn cancelling_queued_download_emits_cancellation_and_releases_picker_slot() {
+        let (mut worker, events, _commands, _) = receipt_tests::worker();
+        worker.gb.download_rules.paused = true;
+
+        let chat: ChatId = "5511999990001@s.whatsapp.net".into();
+        let id = "queued-sticker-1".to_owned();
+        let sticker_key = (chat.clone(), id.clone());
+        worker.sticker_downloads.insert(sticker_key.clone());
+        worker.sticker_clicked.insert(sticker_key.clone());
+        worker.download_media(chat.clone(), id.clone(), None, false);
+        assert!(
+            worker
+                .downloads
+                .is_queued(&(chat.clone(), id.clone(), None))
+        );
+        assert_eq!(worker.picker_downloads(), 1);
+        let _ = events.try_iter().count();
+
+        worker
+            .handle_command(Command::CancelDownload {
+                chat: chat.clone(),
+                message: id.clone(),
+                card: None,
+            })
+            .await;
+
+        assert!(worker.downloads.is_empty());
+        assert!(worker.sticker_downloads.is_empty());
+        assert!(worker.sticker_clicked.is_empty());
+        assert_eq!(worker.picker_downloads(), 0);
+        let emitted: Vec<_> = events.try_iter().collect();
+        assert!(emitted.iter().any(|event| matches!(
+            event,
+            Event::Media {
+                chat: c,
+                message: m,
+                card: None,
+                result: Err(err),
+            } if c == &chat && m == &id && err.contains(DOWNLOAD_CANCELLED)
+        )));
+    }
+
+    #[tokio::test]
+    async fn clicking_queued_picker_sticker_records_click_and_enables_reupload_retry() {
+        let (mut worker, _events, _commands, _) = receipt_tests::worker();
+        worker.gb.download_rules.max_concurrent = 1;
+        worker
+            .downloads
+            .insert(("blocker@s.whatsapp.net".into(), "busy-1".into(), None));
+
+        let chat: ChatId = "5511999990002@s.whatsapp.net".into();
+        let id = "queued-sticker-2".to_owned();
+        let sticker_key = (chat.clone(), id.clone());
+        worker.sticker_downloads.insert(sticker_key.clone());
+        worker.download_media(chat.clone(), id.clone(), None, false);
+        assert!(
+            worker
+                .downloads
+                .is_queued(&(chat.clone(), id.clone(), None))
+        );
+        assert!(!worker.sticker_clicked.contains(&sticker_key));
+
+        worker.download_media(chat.clone(), id.clone(), None, true);
+        assert!(worker.sticker_clicked.contains(&sticker_key));
+        assert!(
+            worker
+                .downloads
+                .queue
+                .front()
+                .is_some_and(|item| { item.chat == chat && item.id == id && item.manual })
+        );
+
+        worker.downloaded(
+            chat.clone(),
+            id.clone(),
+            None,
+            Err("MediaFailure { http_status: Some(404) }".to_owned()),
+        );
+        assert!(!worker.sticker_downloads.contains(&sticker_key));
+        assert!(!worker.sticker_clicked.contains(&sticker_key));
+        assert!(worker.sticker_retried.contains(&sticker_key));
+        assert!(worker.downloads.is_queued(&(chat, id, None)));
     }
 }
 
