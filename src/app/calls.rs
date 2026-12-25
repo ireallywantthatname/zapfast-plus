@@ -294,7 +294,7 @@ impl App {
     ///
     /// A finished call keeps its surface for a moment so the outcome can be
     /// read, then goes; the backend has already released the media.
-    pub(super) fn handle_call_update(&mut self, mut update: CallUpdate) {
+    pub(super) fn handle_call_update(&mut self, update: CallUpdate) {
         let account = self.account().id.clone();
         let other_account = self
             .call_account
@@ -357,12 +357,6 @@ impl App {
                 self.open_call_device_menu = None;
             }
             self.call_device_menu_open = false;
-        }
-        if update.phase == CallPhase::Placing {
-            update
-                .microphone
-                .clone_from(&self.settings.call_audio.microphone);
-            update.speaker.clone_from(&self.settings.call_audio.speaker);
         }
         // A peer who stopped sending video leaves no picture: the last frame
         // is not a live one, so the surface goes back to their photo.
@@ -1760,13 +1754,11 @@ mod tests {
         let directory = tempfile::tempdir().unwrap();
         let (mut app, mut commands) = app(directory.path());
         let ctx = egui::Context::default();
-        app.settings.call_audio.microphone = Some("headset".into());
         let (generation, _) = press_call(&mut app, &mut commands, true);
         // In the same apply, before the worker has said anything.
         let call = app.call.clone().expect("the call is on screen at once");
         assert_eq!(call.phase, CallPhase::Placing);
         assert_eq!(call.generation, generation);
-        assert_eq!(call.microphone.as_deref(), Some("headset"));
         assert!(!app.call_device_menu_open);
         app.call_device_menu_open = true;
         assert!(call.video);

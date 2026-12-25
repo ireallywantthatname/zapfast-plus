@@ -312,17 +312,6 @@ pub enum DeviceKind {
     Camera,
 }
 
-impl crate::settings::CallAudioSettings {
-    pub fn resolve(&self, list: &DeviceList, video: bool) -> ResolvedDevices {
-        let mut devices =
-            resolve_devices(list, self.microphone.clone(), self.speaker.clone(), None);
-        if !video {
-            devices.camera = None;
-        }
-        devices
-    }
-}
-
 /// What a set of selections resolved to against the machine's own list.
 #[derive(Clone, Debug, Default)]
 pub struct ResolvedDevices {
@@ -463,17 +452,9 @@ pub fn is_offer(action: &CallAction) -> bool {
 /// Lists microphones, speakers and cameras for the call screen.
 pub fn devices() -> DeviceList {
     DeviceList {
-        cameras: cameras(),
-        ..audio_device_list()
-    }
-}
-
-/// Settings only needs audio endpoints.
-pub fn audio_device_list() -> DeviceList {
-    DeviceList {
         microphones: audio_devices(crate::call_audio::microphones()),
         speakers: audio_devices(crate::call_audio::speakers()),
-        cameras: Vec::new(),
+        cameras: cameras(),
     }
 }
 
@@ -2132,16 +2113,6 @@ impl Call {
     /// and answering opens the system's default devices unless others are picked meanwhile
     /// ([`Call::prefer_devices`] starts them from Settings).
     pub fn ringing(chat: String, incoming: Box<IncomingCall>, video: bool) -> Self {
-        Self::ringing_with_audio(chat, incoming, video, &Default::default())
-    }
-
-    /// Seed the ringing pickers without opening audio before the user answers.
-    pub fn ringing_with_audio(
-        chat: String,
-        incoming: Box<IncomingCall>,
-        video: bool,
-        audio: &crate::settings::CallAudioSettings,
-    ) -> Self {
         let call_id = incoming.action.call_id().to_owned();
         let group = GroupRoster::of_offer(&incoming);
         log::info!(
@@ -2166,8 +2137,8 @@ impl Call {
             speaker: None,
             video_pipe: None,
             remote_video: false,
-            microphone: audio.microphone.clone(),
-            speaker_device: audio.speaker.clone(),
+            microphone: None,
+            speaker_device: None,
             camera: None,
             lost_devices: Vec::new(),
             camera_wanted: false,
@@ -3870,41 +3841,61 @@ mod tests {
     }
 
     #[test]
-    fn call_audio_defaults_survive_restart_and_missing_devices() {
+    fn preferred_devices_survive_restart_and_missing_devices() {
         let list = machine();
         let mut settings: crate::settings::Settings = serde_json::from_str("{}").unwrap();
-        assert_eq!(settings.call_audio, Default::default());
+        assert_eq!(settings.devices, Default::default());
         let mic = Some(list.microphones[0].id.clone());
         let speaker = Some(list.speakers[0].id.clone());
-        settings.call_audio = crate::settings::CallAudioSettings {
+        settings.devices = crate::settings::DevicePreferences {
             microphone: mic.clone(),
             speaker: speaker.clone(),
+            ..Default::default()
         };
         let saved = serde_json::to_string(&settings).unwrap();
         let loaded: crate::settings::Settings = serde_json::from_str(&saved).unwrap();
-        let audio = loaded.call_audio;
+        let devices = loaded.devices;
         for video in [false, true] {
-            let chosen = audio.resolve(&list, video);
+            let mut chosen = resolve_devices(
+                &list,
+                devices.microphone.clone(),
+                devices.speaker.clone(),
+                devices.camera.clone(),
+            );
+            if !video {
+                chosen.camera = None;
+            }
             assert_eq!(chosen.microphone, mic);
             assert_eq!(chosen.speaker, speaker);
             assert_eq!(chosen.camera.is_some(), video);
-            let mut incoming = Call::ringing_with_audio(
-                GROUP.to_owned(),
-                Box::new(group_offer(Vec::new())),
-                video,
-                &audio,
-            );
+            let mut incoming =
+                Call::ringing(GROUP.to_owned(), Box::new(group_offer(Vec::new())), video);
+            incoming.prefer_devices(&devices);
             assert_eq!(incoming.selections(), (mic.clone(), speaker.clone(), None));
             incoming.set_microphone(None);
             assert_eq!(incoming.selections().0, None);
         }
         let mut unplugged = machine();
         unplugged.microphones[0].id = "other".into();
-        let fallback = audio.resolve(&unplugged, false);
+        let fallback = resolve_devices(
+            &unplugged,
+            devices.microphone.clone(),
+            devices.speaker.clone(),
+            None,
+        );
         assert_eq!(fallback.microphone, None);
         assert_eq!(fallback.speaker, speaker);
         assert_eq!(fallback.lost_devices.len(), 1);
-        assert_eq!(audio.resolve(&list, false).microphone, mic);
+        assert_eq!(
+            resolve_devices(
+                &list,
+                devices.microphone.clone(),
+                devices.speaker.clone(),
+                None,
+            )
+            .microphone,
+            mic
+        );
     }
 
     /// The pickers list what rodio reports, each device named and labelled.

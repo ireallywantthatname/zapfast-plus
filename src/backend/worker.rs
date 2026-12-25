@@ -10228,17 +10228,8 @@ impl Worker {
             Command::SetCallMicrophone(device) => self.set_call_microphone(device),
             Command::SetCallSpeaker(device) => self.set_call_speaker(device),
             Command::SetCallCameraDevice(device) => self.set_call_camera_device(device).await,
-            Command::SetCallAudio(audio) => {
-                self.preferred_devices.microphone = audio.microphone;
-                self.preferred_devices.speaker = audio.speaker;
-            }
-            Command::RefreshCallAudio => {
-                if let Ok(mut devices) =
-                    tokio::task::spawn_blocking(crate::calls::audio_device_list).await
-                {
-                    devices.cameras.clone_from(&self.call_devices.cameras);
-                    self.publish_call_devices(devices);
-                }
+            Command::RefreshCallDevices => {
+                self.emit_call_devices().await;
             }
             Command::LoadCallLog => self.emit_call_log(),
             Command::LoadStatuses => self.emit_statuses(),

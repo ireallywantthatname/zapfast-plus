@@ -1703,19 +1703,7 @@ impl App {
                 crate::util::twelve_hour_clock();
             })
             .ok();
-        app.apply_device_preferences();
-        let folder = app.settings.download_folder.clone();
-        for account in &app.accounts {
-            account
-                .backend
-                .send(Command::SetDownloadFolder(folder.clone()));
-            account
-                .backend
-                .send(Command::SetCallAudio(app.settings.call_audio.clone()));
-            account.backend.send(Command::SetKeepChatsArchived(
-                app.settings.keep_chats_archived,
-            ));
-        }
+        app.send_startup_preferences();
         let login_waker = waker.clone();
         app.login_item.read(move || login_waker.wake());
         let _ = app.roster.save_to(&app.files, &app.dirs.accounts_file());
@@ -9236,6 +9224,19 @@ impl App {
     /// Hands the devices picked in Settings to everything that opens one: the
     /// sound threads (recording and the shared output) and every account's
     /// calls. A recording or call already running keeps its own.
+    fn send_startup_preferences(&mut self) {
+        self.apply_device_preferences();
+        let folder = self.settings.download_folder.clone();
+        for account in &self.accounts {
+            account
+                .backend
+                .send(Command::SetDownloadFolder(folder.clone()));
+            account.backend.send(Command::SetKeepChatsArchived(
+                self.settings.keep_chats_archived,
+            ));
+        }
+    }
+
     fn apply_device_preferences(&mut self) {
         let devices = self.settings.devices.clone();
         crate::audio::set_preferred(crate::audio::Preferred {
@@ -9659,7 +9660,7 @@ impl App {
                     self.backend.send(Command::FetchAccountPrivacy);
                 }
                 if page == Page::Settings && self.page != Page::Settings {
-                    self.backend.send(Command::RefreshCallAudio);
+                    self.backend.send(Command::RefreshCallDevices);
                     self.storage_token += 1;
                     let token = self.storage_token;
                     self.backend.send(Command::LoadStorageStats { token });
@@ -13400,7 +13401,7 @@ impl App {
             }
             Action::FocusSettingsSearch => {
                 if self.page != Page::Settings {
-                    self.backend.send(Command::RefreshCallAudio);
+                    self.backend.send(Command::RefreshCallDevices);
                 }
                 self.page = Page::Settings;
                 self.focus_settings_search = true;
@@ -13984,16 +13985,6 @@ impl App {
             Action::SetDisappearingTimer { chat, seconds } => {
                 self.backend
                     .send(Command::SetDisappearingTimer { chat, seconds });
-            }
-            Action::RefreshCallAudio => {
-                self.backend.send(Command::RefreshCallAudio);
-            }
-            Action::SetCallAudio(audio) => {
-                self.settings.call_audio = audio.clone();
-                self.mark_settings_dirty();
-                for account in &self.accounts {
-                    account.backend.send(Command::SetCallAudio(audio.clone()));
-                }
             }
             Action::SetDownloadFolder(folder) => {
                 self.settings.download_folder = folder.clone();
@@ -21427,15 +21418,29 @@ mod tests {
         let directory = tempfile::tempdir().unwrap();
         let (mut app, mut commands) = two_accounts(directory.path());
         let ctx = egui::Context::default();
-        let audio = crate::settings::CallAudioSettings {
-            microphone: Some("usb-input".into()),
-            speaker: Some("usb-output".into()),
-        };
-        app.apply(Action::SetCallAudio(audio.clone()), &ctx);
-        assert_eq!(app.settings.call_audio, audio);
+        app.apply(
+            Action::SetPreferredDevice(
+                crate::calls::DeviceKind::Microphone,
+                Some("usb-input".into()),
+            ),
+            &ctx,
+        );
+        app.apply(
+            Action::SetPreferredDevice(
+                crate::calls::DeviceKind::Speaker,
+                Some("usb-output".into()),
+            ),
+            &ctx,
+        );
+        assert_eq!(
+            app.settings.devices.microphone.as_deref(),
+            Some("usb-input")
+        );
+        assert_eq!(app.settings.devices.speaker.as_deref(), Some("usb-output"));
+        let expected = app.settings.devices.clone();
         assert!(
             std::iter::from_fn(|| commands.try_recv().ok()).any(|command| matches!(
-                command, Command::SetCallAudio(ref selected) if selected == &audio
+                command, Command::SetPreferredDevices(ref selected) if selected == &expected
             ))
         );
         let folder = directory.path().join("Downloads");
@@ -21452,6 +21457,60 @@ mod tests {
             std::iter::from_fn(|| commands.try_recv().ok())
                 .any(|command| matches!(command, Command::SetKeepChatsArchived(false))),
             "the hidden account unarchives on new messages too"
+        );
+    }
+
+    #[test]
+    fn startup_preferences_and_settings_refresh_enumerate_all_devices_without_clobbering() {
+        let directory = tempfile::tempdir().unwrap();
+        let dirs = AppDirs::under(directory.path());
+        let settings_path = dirs.settings_file();
+        std::fs::create_dir_all(settings_path.parent().unwrap()).unwrap();
+        std::fs::write(
+            &settings_path,
+            r#"{
+                "call_audio":{"microphone":"legacy-mic","speaker":"legacy-spk"},
+                "devices":{"microphone":"picked-mic","camera":"cam-1"}
+            }"#,
+        )
+        .unwrap();
+        let loaded = Settings::load(&settings_path);
+        let mut app = App::headless(dirs, loaded).0;
+        let (backend, mut commands) = Backend::recording();
+        app.accounts[0].backend = backend;
+        let ctx = egui::Context::default();
+
+        app.send_startup_preferences();
+        let startup: Vec<Command> = std::iter::from_fn(|| commands.try_recv().ok()).collect();
+        let device_commands: Vec<&crate::settings::DevicePreferences> = startup
+            .iter()
+            .filter_map(|command| match command {
+                Command::SetPreferredDevices(devices) => Some(devices),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(device_commands.len(), 1);
+        assert_eq!(device_commands[0].microphone.as_deref(), Some("picked-mic"));
+        assert_eq!(device_commands[0].speaker.as_deref(), Some("legacy-spk"));
+        assert_eq!(device_commands[0].camera.as_deref(), Some("cam-1"));
+
+        app.apply(Action::Open(Page::Settings), &ctx);
+        let open_commands: Vec<Command> = std::iter::from_fn(|| commands.try_recv().ok()).collect();
+        assert!(
+            open_commands
+                .iter()
+                .any(|command| matches!(command, Command::RefreshCallDevices))
+        );
+
+        app.apply(Action::Open(Page::Chats), &ctx);
+        let _ = std::iter::from_fn(|| commands.try_recv().ok()).count();
+        app.apply(Action::FocusSettingsSearch, &ctx);
+        let search_commands: Vec<Command> =
+            std::iter::from_fn(|| commands.try_recv().ok()).collect();
+        assert!(
+            search_commands
+                .iter()
+                .any(|command| matches!(command, Command::RefreshCallDevices))
         );
     }
 

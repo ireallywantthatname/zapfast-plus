@@ -202,14 +202,6 @@ name or description, in the interface language or in English.
 - **Locked chats code**: the local code that opens the **Locked** tab. It hides
   chats and adds no encryption beyond the encrypted message archive.
 
-**Calls**
-
-- **Microphone** and **Speaker** select the input and output for new voice
-  and video calls across all accounts. Choose **System default** to follow
-  the operating system for either device. Voice messages keep using the
-  system default. **Refresh devices** updates both lists after connecting
-  a headset.
-
 **Notifications**
 
 - **Desktop notifications**: for chats you are not looking at. Muted chats stay

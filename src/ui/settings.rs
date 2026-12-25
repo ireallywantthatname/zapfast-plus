@@ -799,46 +799,6 @@ fn sections(app: &App) -> Vec<Section> {
         },
     );
 
-    let mut calls = Section::new(translated(locale, "Calls"));
-    calls.row(
-        translated(locale, "Microphone"),
-        translated(locale, "Input for voice and video calls"),
-        |ui, app| {
-            let mut audio = app.settings.call_audio.clone();
-            if audio_picker(
-                ui,
-                app.locale,
-                "settings-mic",
-                &app.call_devices.microphones,
-                &mut audio.microphone,
-            ) {
-                app.actions.push(Action::SetCallAudio(audio));
-            }
-        },
-    );
-    calls.row(
-        translated(locale, "Speaker"),
-        translated(locale, "Output for voice and video calls"),
-        |ui, app| {
-            let mut audio = app.settings.call_audio.clone();
-            if audio_picker(
-                ui,
-                app.locale,
-                "settings-speaker",
-                &app.call_devices.speakers,
-                &mut audio.speaker,
-            ) {
-                app.actions.push(Action::SetCallAudio(audio));
-            }
-        },
-    );
-    calls.block(vec![translated(locale, "Refresh devices")], |ui, app| {
-        let label = crate::i18n::gettext(app.locale, "Refresh devices");
-        if theme::soft_button(ui, &app.palette, None, &label, true).clicked() {
-            app.actions.push(Action::RefreshCallAudio);
-        }
-    });
-
     let mut notifications = Section::new(translated(locale, "Notifications"));
     notifications.account_toggle(
         translated(locale, "Desktop notifications"),
@@ -1256,7 +1216,6 @@ fn sections(app: &App) -> Vec<Section> {
         support,
         appearance,
         chats,
-        calls,
         notifications,
         devices,
         privacy,
@@ -1267,40 +1226,6 @@ fn sections(app: &App) -> Vec<Section> {
     super::gb::append_sections(app, &mut all);
     all.push(about_section);
     all
-}
-
-fn audio_picker(
-    ui: &mut egui::Ui,
-    locale: Locale,
-    salt: &str,
-    devices: &[crate::calls::AudioDevice],
-    selected: &mut Option<String>,
-) -> bool {
-    let default = crate::i18n::gettext(locale, "System default");
-    let unavailable = crate::i18n::gettext(locale, "Unavailable");
-    let label = match selected.as_deref() {
-        None => default.as_ref(),
-        Some(id) => devices
-            .iter()
-            .find(|device| device.id == id)
-            .map_or(unavailable.as_ref(), |device| device.label.as_str()),
-    };
-    let mut changed = false;
-    egui::ComboBox::from_id_salt(salt)
-        .width(ui.available_width().clamp(80.0, 232.0))
-        .truncate()
-        .selected_text(label)
-        .show_ui(ui, |ui| {
-            changed |= ui
-                .selectable_value(selected, None, default.as_ref())
-                .changed();
-            for device in devices {
-                changed |= ui
-                    .selectable_value(selected, Some(device.id.clone()), device.label.as_str())
-                    .changed();
-            }
-        });
-    changed
 }
 
 fn kofi_button(ui: &mut egui::Ui, app: &mut App) {
@@ -3058,5 +2983,26 @@ mod tests {
         let mut account = Section::new(translated(Locale::English, "Account"));
         account.block(Vec::new(), |_, _| {});
         assert!(account.visible(&Filter::new("unlink")).1.is_empty());
+    }
+
+    #[test]
+    fn settings_sections_have_audio_and_video_without_duplicate_calls_section() {
+        let dir = tempfile::tempdir().unwrap();
+        let dirs = crate::paths::AppDirs::under(dir.path());
+        let app = App::headless(dirs, crate::settings::Settings::default()).0;
+        let list = sections(&app);
+        let section_titles: Vec<String> = list
+            .iter()
+            .map(|section| section.title.source.to_string())
+            .collect();
+        assert!(!section_titles.iter().any(|title| title == "Calls"));
+        let av = list
+            .into_iter()
+            .find(|section| section.title.source.as_ref() == "Audio and video")
+            .expect("Audio and video section exists");
+        assert_eq!(
+            titles(av, &Filter::new("")),
+            ["Microphone", "Speaker", "Camera"]
+        );
     }
 }

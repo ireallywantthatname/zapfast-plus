@@ -438,20 +438,6 @@ pub enum NotificationSound {
     Custom(std::path::PathBuf),
 }
 
-/// System device IDs for new calls. Each unset endpoint follows the system default.
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(default)]
-pub struct CallAudioSettings {
-    pub microphone: Option<String>,
-    pub speaker: Option<String>,
-}
-
-impl CallAudioSettings {
-    pub fn is_default(&self) -> bool {
-        self.microphone.is_none() && self.speaker.is_none()
-    }
-}
-
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Settings {
@@ -566,8 +552,6 @@ pub struct Settings {
     pub download_updates_automatically: bool,
     /// Voice and audio playback speed multiplier.
     pub voice_speed: f32,
-    #[serde(skip_serializing_if = "CallAudioSettings::is_default")]
-    pub call_audio: CallAudioSettings,
     /// Pause other apps' media while recording, or while a voice message,
     /// audio, or video plays with sound.
     pub pause_other_media: bool,
@@ -756,7 +740,6 @@ impl Default for Settings {
             download_updates_automatically: false,
             save_contacts_to_phone: true,
             voice_speed: 1.0,
-            call_audio: CallAudioSettings::default(),
             pause_other_media: true,
             pause_media_while_recording: None,
             pause_media_while_playing: None,
@@ -886,6 +869,7 @@ impl Settings {
                 Ok(mut settings) => {
                     settings.migrate();
                     settings.fold_legacy_media_pause();
+                    settings.fold_legacy_call_audio(&contents);
                     if let Some(code) = settings.chat_lock_code.take() {
                         settings.set_chat_lock_code(Some(&code));
                         if let Err(error) = settings.save(path) {
@@ -974,6 +958,40 @@ impl Settings {
         let playing = self.pause_media_while_playing.take();
         if recording.is_some() || playing.is_some() {
             self.pause_other_media = recording.unwrap_or(true) && playing.unwrap_or(true);
+        }
+    }
+
+    fn fold_legacy_call_audio(&mut self, contents: &str) {
+        #[derive(Default, Deserialize)]
+        #[serde(default)]
+        struct LegacyCallAudio {
+            microphone: Option<String>,
+            speaker: Option<String>,
+        }
+
+        #[derive(Deserialize)]
+        struct LegacyCallAudioFile {
+            #[serde(default)]
+            call_audio: Option<LegacyCallAudio>,
+        }
+
+        let Ok(LegacyCallAudioFile {
+            call_audio: Some(legacy),
+        }) = serde_json::from_str::<LegacyCallAudioFile>(contents)
+        else {
+            return;
+        };
+        if self.devices.microphone.is_none()
+            && let Some(microphone) = legacy.microphone.filter(|id| !id.is_empty())
+        {
+            self.devices
+                .set(crate::calls::DeviceKind::Microphone, Some(microphone), None);
+        }
+        if self.devices.speaker.is_none()
+            && let Some(speaker) = legacy.speaker.filter(|id| !id.is_empty())
+        {
+            self.devices
+                .set(crate::calls::DeviceKind::Speaker, Some(speaker), None);
         }
     }
 
@@ -1781,6 +1799,57 @@ mod tests {
         devices.name_lost(&mut lost);
         let names: Vec<&str> = lost.iter().map(|device| device.name.as_str()).collect();
         assert_eq!(names, ["USB Webcam", "alsa_input.usb-mic", "Headset"]);
+    }
+
+    #[test]
+    fn legacy_call_audio_migrates_into_devices_without_overwriting_explicit_entries() {
+        use crate::calls::DeviceKind;
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.json");
+
+        std::fs::write(
+            &path,
+            r#"{"call_audio":{"microphone":"legacy-mic","speaker":"legacy-spk"}}"#,
+        )
+        .unwrap();
+        let loaded = Settings::load(&path);
+        assert_eq!(
+            loaded.devices.get(DeviceKind::Microphone),
+            Some("legacy-mic")
+        );
+        assert_eq!(loaded.devices.get(DeviceKind::Speaker), Some("legacy-spk"));
+        assert_eq!(loaded.devices.get(DeviceKind::Camera), None);
+        loaded.save(&path).unwrap();
+        let saved: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert!(saved.get("call_audio").is_none());
+        assert_eq!(saved["devices"]["microphone"], "legacy-mic");
+        assert_eq!(saved["devices"]["speaker"], "legacy-spk");
+
+        std::fs::write(
+            &path,
+            r#"{
+                "call_audio":{"microphone":"old-mic","speaker":"old-spk"},
+                "devices":{"microphone":"new-mic","microphone_name":"New Mic","camera":"cam-1"}
+            }"#,
+        )
+        .unwrap();
+        let merged = Settings::load(&path);
+        assert_eq!(merged.devices.get(DeviceKind::Microphone), Some("new-mic"));
+        assert_eq!(merged.devices.name(DeviceKind::Microphone), Some("New Mic"));
+        assert_eq!(merged.devices.get(DeviceKind::Speaker), Some("old-spk"));
+        assert_eq!(merged.devices.get(DeviceKind::Camera), Some("cam-1"));
+        merged.save(&path).unwrap();
+        let saved: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert!(saved.get("call_audio").is_none());
+        assert_eq!(saved["devices"]["microphone"], "new-mic");
+        assert_eq!(saved["devices"]["speaker"], "old-spk");
+
+        std::fs::write(&path, r#"{"call_audio":{"microphone":"","speaker":""}}"#).unwrap();
+        let empty = Settings::load(&path);
+        assert_eq!(empty.devices, DevicePreferences::default());
     }
 
     #[test]

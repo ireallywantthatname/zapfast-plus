@@ -1819,6 +1819,32 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn refresh_call_devices_publishes_full_device_list_and_keeps_preferred_devices() {
+        let (mut worker, events, _, _) = super::super::receipt_tests::worker();
+        let picked = crate::settings::DevicePreferences {
+            microphone: Some("usb-mic".into()),
+            speaker: Some("headset".into()),
+            camera: Some("cam-1".into()),
+            ..Default::default()
+        };
+        worker
+            .handle_command(Command::SetPreferredDevices(picked.clone()))
+            .await;
+        assert_eq!(worker.preferred_devices, picked);
+
+        worker.handle_command(Command::RefreshCallDevices).await;
+        let published = events
+            .try_iter()
+            .find_map(|event| match event {
+                Event::CallDevices(devices) => Some(*devices),
+                _ => None,
+            })
+            .expect("RefreshCallDevices emits Event::CallDevices");
+        assert_eq!(published, worker.call_devices);
+        assert_eq!(worker.preferred_devices, picked);
+    }
+
     /// A call that rang here and whose end never arrived must not keep the account busy: the next
     /// offer would be refused at once, and the caller would hear one ring and the call drop.
     #[test]
