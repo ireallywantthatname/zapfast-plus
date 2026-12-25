@@ -541,7 +541,7 @@ pub fn hidden_content_lines(
     chat_title: Option<String>,
 ) -> (String, String) {
     (
-        chat_title.unwrap_or_else(|| "ZapFast".to_owned()),
+        chat_title.unwrap_or_else(|| "ZapFast Plus".to_owned()),
         // Translators: the body of a notification that hides who wrote and
         // what: a message has arrived.
         crate::i18n::pgettext(locale, "notification", "New message").into_owned(),
@@ -1196,7 +1196,11 @@ mod tests {
             (Locale::Turkish, "Yeni mesaj"),
             (Locale::Indonesian, "Pesan baru"),
         ] {
-            assert_eq!(hidden_content_lines(locale, None).1, body, "{locale:?}");
+            assert_eq!(
+                hidden_content_lines(locale, None),
+                ("ZapFast Plus".to_owned(), body.to_owned()),
+                "{locale:?}"
+            );
         }
     }
 

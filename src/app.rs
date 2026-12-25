@@ -36988,7 +36988,7 @@ mod app_lock_tests {
         app.lock_app();
         app.maybe_notify(CHAT, &message);
         let shown = app.notifications.shown.last().unwrap();
-        assert_eq!(shown.title, "ZapFast");
+        assert_eq!(shown.title, "ZapFast Plus");
         assert_eq!(shown.body, "New message");
         assert_eq!(shown.picture, None);
         assert_eq!(
@@ -37029,7 +37029,10 @@ mod app_lock_tests {
 
         app.settings.gb.notify_hide_sender = true;
         app.maybe_notify(CHAT, &message);
-        assert_eq!(app.notifications.shown.last().unwrap().title, "ZapFast");
+        assert_eq!(
+            app.notifications.shown.last().unwrap().title,
+            "ZapFast Plus"
+        );
 
         app.settings.gb.notify_hide_sender = false;
         app.settings.notification_content = true;

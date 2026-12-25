@@ -5,7 +5,6 @@ edition = "2024"
 rust-version = "1.98"
 license = "MIT"
 description = "A native WhatsApp client built with Rust and egui"
-homepage = "https://zapfast.rocks"
 repository = "https://github.com/lucasapolinarioo/zapfast-plus"
 keywords = ["whatsapp", "chat", "egui", "messaging"]
 categories = ["gui"]
@@ -90,7 +89,7 @@ tiny-skia = { version = "0.12", default-features = false, features = ["std", "si
 # (#1864, #1866, #1868), kept across PN/LID migration (#1869), and an
 # unverifiable companion message asks for a retry instead of being dropped
 # (#1870, #1880, #1883); ZapFast #1052. Since 0.8.0 it decodes MLow's low-rate
-# frames (#2067), holds the peer's last video rotation (#2161), keeps pictures
+# frames (#2067) and holds the peer's last video rotation (#2161).
 whatsapp-rust = { git = "https://github.com/oxidezap/whatsapp-rust", rev = "9242aad91cd272d3627519fb21b09135c73bf8bf", default-features = false, features = ["sqlite-storage", "tokio-transport", "tokio-runtime", "ureq-client", "tokio-native", "voip", "ring"] }
 tokio = { version = "1", features = ["rt-multi-thread", "sync", "time", "macros", "fs", "net", "io-util"] }
 # Queue between the call's audio streams and the engine.
