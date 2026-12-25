@@ -1708,6 +1708,11 @@ impl Archive {
     /// Stores a privacy id mapping and reconciles history already filed under
     /// the privacy id with the canonical phone-number chat.
     pub fn put_lid(&self, lid: &str, pn: &str) -> Result<bool> {
+        self.put_lid_with_orphans(lid, pn)
+            .map(|(changed, _)| changed)
+    }
+
+    pub fn put_lid_with_orphans(&self, lid: &str, pn: &str) -> Result<(bool, Vec<PathBuf>)> {
         let transaction = Batch::begin(&self.connection)?;
         let lid_chat = format!("{lid}@lid");
         let phone_chat = format!("{pn}@s.whatsapp.net");
@@ -1833,7 +1838,7 @@ impl Archive {
             params![lid_chat, phone_chat],
         )?;
         Self::move_message_metadata(&transaction, &lid_chat, &phone_chat)?;
-        self.settle_duplicates(&phone_chat, copies, Reactions::Kept)?;
+        let candidate_orphans = self.settle_duplicates(&phone_chat, copies, Reactions::Kept)?;
         transaction.execute(
             "INSERT OR IGNORE INTO polls (chat, id, creator, secret) SELECT ?2, id, creator, secret FROM polls WHERE chat = ?1",
             params![lid_chat, phone_chat],
@@ -1938,8 +1943,17 @@ impl Archive {
         )?;
         self.purge_chat_rows(&lid_chat)?;
         transaction.execute("DELETE FROM chats WHERE id = ?1", params![lid_chat])?;
+        let mut orphans = Vec::new();
+        for path in candidate_orphans {
+            if !self.file_in_use(&path)? {
+                orphans.push(path);
+            }
+        }
         transaction.commit()?;
-        Ok(changed > 0 || favorite || removed > 0 || had_lid_chat || restored > 0)
+        Ok((
+            changed > 0 || favorite || removed > 0 || had_lid_chat || restored > 0,
+            orphans,
+        ))
     }
 
     /// Both copies of each message that merging `from` into `to` meets and
@@ -2000,14 +2014,14 @@ impl Archive {
         chat: &str,
         copies: Vec<(String, [MessageCopy; 2])>,
         reactions: Reactions,
-    ) -> Result<()> {
+    ) -> Result<Vec<PathBuf>> {
+        let mut orphans = Vec::new();
         for (id, copies) in copies {
             let Some(row) = self.stored_copy(chat, &id)? else {
                 continue;
             };
             let [_, there] = &copies;
             if there.content.is_none() {
-                // What was there cannot be read here: it stays as it was.
                 if row.json != there.json || row.edited != there.edited {
                     self.connection.execute(
                         "UPDATE messages SET content = ?3, edited = ?4 WHERE chat = ?1 AND id = ?2",
@@ -2015,13 +2029,13 @@ impl Archive {
                     )?;
                 }
             } else if let Some(kept) = &row.content {
-                self.settle_content(chat, &id, kept, row.edited, &copies)?;
+                self.settle_content(chat, &id, kept, row.edited, &copies, &mut orphans)?;
             }
             if reactions == Reactions::Both {
                 self.merge_reactions(chat, &id, &row.reactions, &copies)?;
             }
         }
-        Ok(())
+        Ok(orphans)
     }
 
     fn settle_content(
@@ -2031,6 +2045,7 @@ impl Archive {
         kept: &Content,
         kept_edited: bool,
         copies: &[MessageCopy; 2],
+        orphans: &mut Vec<PathBuf>,
     ) -> Result<()> {
         if copies
             .iter()
@@ -2057,6 +2072,14 @@ impl Archive {
                         serde_json::to_string(opened_content).unwrap_or_default()
                     ],
                 )?;
+            }
+            for path in std::iter::once(kept)
+                .chain(copies.iter().filter_map(|copy| copy.content.as_ref()))
+                .filter_map(|content| content.media().and_then(|media| media.path.clone()))
+            {
+                if !orphans.contains(&path) {
+                    orphans.push(path);
+                }
             }
             return Ok(());
         }
@@ -7953,6 +7976,101 @@ pub(crate) mod tests {
                 .unwrap()
                 .is_none()
         );
+    }
+
+    #[test]
+    fn put_lid_with_orphans_returns_replaced_view_once_files_when_unused() {
+        let archive = Archive::in_memory().unwrap();
+        let pn_chat = "15550000111@s.whatsapp.net";
+        let lid_chat = "777888999@lid";
+        let other_chat = "15550000222@s.whatsapp.net";
+        archive.ensure_chat(pn_chat, "Ada").unwrap();
+        archive.ensure_chat(lid_chat, "Ada").unwrap();
+        archive.ensure_chat(other_chat, "Bob").unwrap();
+
+        let make_unopened = |chat: &str, id: &str, path: &str| {
+            let mut row = message(chat, id, 100, false);
+            row.thumbnail = Some(vec![1, 2, 3]);
+            row.content = Content::Image {
+                caption: None,
+                motion: None,
+                media: crate::model::Media {
+                    view_once: true,
+                    mime: "image/jpeg".into(),
+                    size: 42,
+                    width: Some(10),
+                    height: Some(10),
+                    album: None,
+                    path: Some(PathBuf::from(path)),
+                    state: crate::model::MediaState::Idle,
+                },
+            };
+            row
+        };
+        let make_opened = |chat: &str, id: &str| {
+            let mut row = message(chat, id, 100, false);
+            row.content = Content::PhoneOnly {
+                view_once: true,
+                live_location: false,
+                once: Some(crate::model::OnceMedia::Photo),
+                opened: true,
+            };
+            row
+        };
+
+        archive
+            .insert_message(
+                &make_unopened(pn_chat, "vo-1", "/cache/.zf-once-pn.jpg"),
+                Some(b"raw-1"),
+            )
+            .unwrap();
+        archive
+            .insert_message(&make_opened(lid_chat, "vo-1"), None)
+            .unwrap();
+
+        archive
+            .insert_message(&make_opened(pn_chat, "vo-2"), None)
+            .unwrap();
+        archive
+            .insert_message(
+                &make_unopened(lid_chat, "vo-2", "/cache/.zf-once-lid.jpg"),
+                Some(b"raw-2"),
+            )
+            .unwrap();
+
+        archive
+            .insert_message(
+                &make_unopened(pn_chat, "vo-3", "/cache/.zf-once-shared.jpg"),
+                Some(b"raw-3"),
+            )
+            .unwrap();
+        archive
+            .insert_message(&make_opened(lid_chat, "vo-3"), None)
+            .unwrap();
+        archive
+            .insert_message(
+                &make_unopened(other_chat, "vo-ref", "/cache/.zf-once-shared.jpg"),
+                Some(b"raw-ref"),
+            )
+            .unwrap();
+
+        let (changed, mut orphans) = archive
+            .put_lid_with_orphans("777888999", "15550000111")
+            .unwrap();
+        assert!(changed);
+        orphans.sort();
+        assert_eq!(
+            orphans,
+            vec![
+                PathBuf::from("/cache/.zf-once-lid.jpg"),
+                PathBuf::from("/cache/.zf-once-pn.jpg"),
+            ]
+        );
+
+        let settled = archive.message(pn_chat, "vo-1").unwrap().unwrap();
+        assert!(settled.content.is_opened_view_once());
+        assert!(settled.thumbnail.is_none());
+        assert!(archive.raw(pn_chat, "vo-1").unwrap().is_none());
     }
 
     /// A merge reads only the copies it has something to settle on, and

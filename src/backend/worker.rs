@@ -5359,13 +5359,16 @@ impl Worker {
             .archive
             .has_statuses_from(&format!("{lid}@lid"))
             .unwrap_or(false);
-        let changed = match self.archive.put_lid(lid, pn) {
-            Ok(changed) => changed,
+        let (changed, orphan_media) = match self.archive.put_lid_with_orphans(lid, pn) {
+            Ok(result) => result,
             Err(error) => {
                 log::warn!("could not remember an id mapping: {error}");
                 return;
             }
         };
+        if !orphan_media.is_empty() {
+            self.drop_cached_media(&orphan_media);
+        }
         self.lid_to_pn.insert(lid.to_owned(), pn.to_owned());
         self.normalize_gb_keys();
         self.sync_call_intercept_rules();
@@ -19631,9 +19634,36 @@ pub(super) struct Prepared {
 
 /// Disk- or memory-backed payload for an outgoing prepared attachment so large
 /// videos and documents (up to 2 GiB) never amplify RAM during cache filing.
+struct TempFileGuard {
+    path: Option<PathBuf>,
+}
+
+impl TempFileGuard {
+    fn new(path: PathBuf) -> Self {
+        Self { path: Some(path) }
+    }
+
+    fn path(&self) -> Option<&Path> {
+        self.path.as_deref()
+    }
+
+    fn disarm(&mut self) -> Option<PathBuf> {
+        self.path.take()
+    }
+}
+
+impl Drop for TempFileGuard {
+    fn drop(&mut self) {
+        if let Some(path) = self.path.take() {
+            let _ = std::fs::remove_file(path);
+        }
+    }
+}
+
 enum PreparedData {
     Bytes(Vec<u8>),
-    File { path: PathBuf, move_temp: bool },
+    File(PathBuf),
+    TempFile(TempFileGuard),
 }
 
 struct PreparedAttachment {
@@ -20133,10 +20163,7 @@ async fn prepare_document_from_path(
             pages: None,
         },
         thumbnail: None,
-        data: PreparedData::File {
-            path: path.to_path_buf(),
-            move_temp: false,
-        },
+        data: PreparedData::File(path.to_path_buf()),
         mime: mime_owned,
         file_name: Some(name),
     })
@@ -20168,10 +20195,7 @@ async fn prepare_audio_from_path(
             waveform: Vec::new(),
         },
         thumbnail: None,
-        data: PreparedData::File {
-            path: path.to_path_buf(),
-            move_temp: false,
-        },
+        data: PreparedData::File(path.to_path_buf()),
         mime: mime_owned,
         file_name: file_name.map(str::to_owned),
     })
@@ -20197,14 +20221,13 @@ async fn prepare_video_from_path(
     let exceeds_inline = size > max_inline_bytes;
     let needs_transcode = !is_mp4 || exceeds_inline;
 
-    let (send_path, send_size, move_temp) = if needs_transcode {
+    let (send_path, send_size, temp_guard) = if needs_transcode {
         match mode {
             VideoSendMode::SendLargeAsDocument => {
                 return prepare_document_from_path(client, path, size, mime, file_name, uploading)
                     .await;
             }
             VideoSendMode::AutoSmart if size > max_inline_bytes.saturating_mul(4) => {
-                // Very large files (> 4x inline ceiling) go directly as lossless documents up to 2 GiB.
                 return prepare_document_from_path(client, path, size, mime, file_name, uploading)
                     .await;
             }
@@ -20222,11 +20245,12 @@ async fn prepare_video_from_path(
                 .map_err(|error| error.to_string())?;
                 match transcoded {
                     Ok(out_path) => {
+                        let guard = TempFileGuard::new(out_path.clone());
                         let out_size = tokio::fs::metadata(&out_path)
                             .await
                             .map(|meta| meta.len())
                             .map_err(|error| error.to_string())?;
-                        (out_path, out_size, true)
+                        (out_path, out_size, Some(guard))
                     }
                     Err(error) if mode == VideoSendMode::AutoSmart => {
                         log::warn!(
@@ -20242,13 +20266,10 @@ async fn prepare_video_from_path(
             }
         }
     } else {
-        (path.to_path_buf(), size, false)
+        (path.to_path_buf(), size, None)
     };
 
     if uploading.is_some_and(Uploading::cancelled) {
-        if move_temp {
-            let _ = tokio::fs::remove_file(&send_path).await;
-        }
         return Err(UPLOAD_CANCELLED.to_owned());
     }
 
@@ -20272,16 +20293,7 @@ async fn prepare_video_from_path(
         .filter(|poster| poster.seconds > 0)
         .map(|poster| poster.seconds);
 
-    let upload_result = upload_file_stream(client, &send_path, MediaType::Video, uploading).await;
-    let upload = match upload_result {
-        Ok(upload) => upload,
-        Err(error) => {
-            if move_temp {
-                let _ = tokio::fs::remove_file(&send_path).await;
-            }
-            return Err(error);
-        }
-    };
+    let upload = upload_file_stream(client, &send_path, MediaType::Video, uploading).await?;
 
     let mime_owned = "video/mp4".to_owned();
     let mut message = video_message(upload, {
@@ -20314,9 +20326,9 @@ async fn prepare_video_from_path(
             note: false,
         },
         thumbnail,
-        data: PreparedData::File {
-            path: send_path,
-            move_temp,
+        data: match temp_guard {
+            Some(guard) => PreparedData::TempFile(guard),
+            None => PreparedData::File(send_path),
         },
         mime: mime_owned,
         file_name: file_name.map(str::to_owned),
@@ -21047,10 +21059,8 @@ async fn file_outbound_attachment(
                 )
             })
             .ok_or_else(|| "View once is only available for photos and videos".to_owned())?;
-        if let PreparedData::File {
-            path,
-            move_temp: true,
-        } = &prepared.data
+        if let PreparedData::TempFile(mut guard) = prepared.data
+            && let Some(path) = guard.disarm()
         {
             let _ = tokio::fs::remove_file(path).await;
         }
@@ -21078,21 +21088,21 @@ async fn file_outbound_attachment(
                     .await
                     .map_err(|error| error.to_string())?;
             }
-            PreparedData::File {
-                path: src,
-                move_temp: true,
-            } => {
-                if tokio::fs::rename(&src, &path).await.is_err() {
-                    tokio::fs::copy(&src, &path)
-                        .await
-                        .map_err(|error| error.to_string())?;
-                    let _ = tokio::fs::remove_file(&src).await;
+            PreparedData::TempFile(mut guard) => {
+                if let Some(src) = guard.path().map(Path::to_path_buf) {
+                    if tokio::fs::rename(&src, &path).await.is_ok() {
+                        let _ = guard.disarm();
+                    } else {
+                        tokio::fs::copy(&src, &path)
+                            .await
+                            .map_err(|error| error.to_string())?;
+                        if let Some(src) = guard.disarm() {
+                            let _ = tokio::fs::remove_file(&src).await;
+                        }
+                    }
                 }
             }
-            PreparedData::File {
-                path: src,
-                move_temp: false,
-            } => {
+            PreparedData::File(src) => {
                 if src != path {
                     tokio::fs::copy(&src, &path)
                         .await
@@ -26969,6 +26979,125 @@ mod tests {
         let preview = build_preview_jpeg(&oriented_jpeg).expect("valid oriented preview");
         let decoded = image::load_from_memory(&preview).expect("decode preview jpeg");
         assert_eq!((decoded.width(), decoded.height()), (20, 40));
+    }
+
+    #[test]
+    fn temp_file_guard_removes_transcoded_file_on_early_error_and_keeps_when_disarmed() {
+        let dir = tempfile::tempdir().unwrap();
+        let leaked = dir.path().join("transcode-cancelled.mp4");
+        std::fs::write(&leaked, b"transcoded-video").unwrap();
+        let result: Result<(), String> = (|| {
+            let mut prepared = PreparedAttachment {
+                message: wa::Message::default(),
+                content: Content::text("fallback"),
+                thumbnail: None,
+                data: PreparedData::TempFile(TempFileGuard::new(leaked.clone())),
+                mime: "video/mp4".into(),
+                file_name: Some("clip.mp4".into()),
+            };
+            mark_view_once_media_message(&mut prepared.message)?;
+            Ok(())
+        })();
+        assert!(result.is_err());
+        assert!(!leaked.exists());
+
+        let kept = dir.path().join("transcode-disarmed.mp4");
+        std::fs::write(&kept, b"transcoded-video").unwrap();
+        {
+            let mut guard = TempFileGuard::new(kept.clone());
+            assert_eq!(guard.path(), Some(kept.as_path()));
+            assert_eq!(guard.disarm(), Some(kept.clone()));
+        }
+        assert!(kept.exists());
+    }
+
+    #[test]
+    fn learn_lid_deletes_orphaned_view_once_file_from_cache() {
+        const LID_USER: &str = "5566778899";
+        const PN_USER: &str = "5511999990013";
+        const LID_CHAT: &str = "5566778899@lid";
+        const PN_CHAT: &str = "5511999990013@s.whatsapp.net";
+
+        let (mut worker, _events, _inbox, _wa) = receipt_tests::worker();
+        worker.archive.ensure_chat(PN_CHAT, "Peer").unwrap();
+        worker.archive.ensure_chat(LID_CHAT, "Peer").unwrap();
+
+        let cache_dir = worker.dirs.media_cache_dir();
+        std::fs::create_dir_all(&cache_dir).unwrap();
+        let sealed = cache_dir.join(".zf-once-reconcile.jpg");
+        std::fs::write(&sealed, b"sealed-ciphertext").unwrap();
+
+        let unopened = Message {
+            id: "vo-reconcile".into(),
+            chat: PN_CHAT.into(),
+            sender: PN_CHAT.into(),
+            sender_name: None,
+            from_me: false,
+            timestamp: 100,
+            content: Content::Image {
+                caption: None,
+                motion: None,
+                media: Media {
+                    view_once: true,
+                    mime: "image/jpeg".into(),
+                    size: 17,
+                    width: Some(10),
+                    height: Some(10),
+                    album: None,
+                    path: Some(sealed.clone()),
+                    state: crate::model::MediaState::Idle,
+                },
+            },
+            status: Delivery::None,
+            delivered_at: None,
+            read_at: None,
+            quoted: None,
+            reactions: Vec::new(),
+            history_order: None,
+            edited: false,
+            mentions: Vec::new(),
+            forwarded: false,
+            thumbnail: Some(vec![1, 2, 3]),
+        };
+        let opened = Message {
+            id: "vo-reconcile".into(),
+            chat: LID_CHAT.into(),
+            sender: LID_CHAT.into(),
+            sender_name: None,
+            from_me: false,
+            timestamp: 100,
+            content: Content::PhoneOnly {
+                view_once: true,
+                live_location: false,
+                once: Some(crate::model::OnceMedia::Photo),
+                opened: true,
+            },
+            status: Delivery::None,
+            delivered_at: None,
+            read_at: None,
+            quoted: None,
+            reactions: Vec::new(),
+            history_order: None,
+            edited: false,
+            mentions: Vec::new(),
+            forwarded: false,
+            thumbnail: None,
+        };
+        worker
+            .archive
+            .insert_message(&unopened, Some(b"raw-vo"))
+            .unwrap();
+        worker.archive.insert_message(&opened, None).unwrap();
+
+        worker.learn_lid(LID_USER, PN_USER);
+
+        let settled = worker
+            .archive
+            .message(PN_CHAT, "vo-reconcile")
+            .unwrap()
+            .unwrap();
+        assert!(settled.content.is_opened_view_once());
+        assert!(!sealed.exists());
     }
 
     #[tokio::test]
