@@ -1909,17 +1909,6 @@ impl Content {
             *new = Some(old.clone());
         }
         if let (
-            Self::Sticker {
-                audio: Some(new), ..
-            },
-            Self::Sticker {
-                audio: Some(old), ..
-            },
-        ) = (&mut *self, old)
-        {
-            new.path = old.path.clone();
-        }
-        if let (
             Self::Interactive {
                 card: Some(new), ..
             },
@@ -1995,18 +1984,6 @@ impl Content {
             Self::Image { motion: new, .. },
             Self::Image {
                 motion: Some(old), ..
-            },
-        ) = (&mut *self, other)
-            && new
-                .as_ref()
-                .is_none_or(|new| new.path.is_none() && old.path.is_some())
-        {
-            *new = Some(old.clone());
-        }
-        if let (
-            Self::Sticker { audio: new, .. },
-            Self::Sticker {
-                audio: Some(old), ..
             },
         ) = (&mut *self, other)
             && new

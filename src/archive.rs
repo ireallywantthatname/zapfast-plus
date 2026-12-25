@@ -1648,22 +1648,6 @@ impl Archive {
         Ok(false)
     }
 
-    /// Returns all recorded audio-sticker clip paths.
-    pub fn sticker_audio_paths(&self) -> Result<Vec<(String, String, PathBuf)>> {
-        let mut statement = self.connection.prepare(
-            "SELECT chat, id, json_extract(content, '$.audio.path') AS path
-             FROM messages WHERE path IS NOT NULL",
-        )?;
-        let rows = statement.query_map([], |row| {
-            Ok((
-                row.get(0)?,
-                row.get(1)?,
-                PathBuf::from(row.get::<_, String>(2)?),
-            ))
-        })?;
-        rows.collect()
-    }
-
     /// Returns all recorded attachment paths.
     pub fn media_paths(&self) -> Result<Vec<(String, String, std::path::PathBuf)>> {
         let mut statement = self.connection.prepare(

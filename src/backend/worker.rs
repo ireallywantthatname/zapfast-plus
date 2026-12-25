@@ -1993,7 +1993,6 @@ pub async fn run(
     worker.sync_call_intercept_rules();
     worker.backfill();
     worker.backfill_wrapped_stickers();
-    worker.backfill_audio_stickers();
     worker.backfill_extended_polls();
     worker.backfill_media_albums();
     worker.backfill_video_notes();
@@ -4212,11 +4211,6 @@ impl Worker {
                 let _ = self.archive.put_motion_path(&chat, &id, None);
             }
         }
-        for (chat, id, path) in self.archive.sticker_audio_paths().unwrap_or_default() {
-            if !path.exists() {
-                let _ = self.archive.put_sticker_audio_path(&chat, &id, None);
-            }
-        }
         let (mut moved, mut forgotten) = (0, 0);
         for (chat, id, card, path) in rows {
             if path.exists() {
@@ -4251,12 +4245,12 @@ impl Worker {
         }
     }
 
-    /// Reclassify previously unsupported Lottie and audio stickers without
-    /// replaying the entire message archive. Raw protobufs retain the media
-    /// keys.
     fn backfill_wrapped_stickers(&mut self) {
-        const KEY: &str = "wrapped_stickers";
-        if self.archive.meta(KEY).ok().flatten().as_deref() == Some("1") {
+        const WRAPPED_KEY: &str = "wrapped_stickers";
+        const AUDIO_KEY: &str = "audio_stickers";
+        let need_wrapped = self.archive.meta(WRAPPED_KEY).ok().flatten().as_deref() != Some("1");
+        let need_audio = self.archive.meta(AUDIO_KEY).ok().flatten().as_deref() != Some("1");
+        if !need_wrapped && !need_audio {
             return;
         }
         let rows = match self.archive.unsupported_with_raw() {
@@ -4273,7 +4267,13 @@ impl Worker {
                 continue;
             };
             let base = message.base_message();
-            if !base.lottie_sticker_message.is_set() && !base.audio_sticker_message.is_set() {
+            let unwrapped = unwrap_view_once_base(&message);
+            let is_wrapped = need_wrapped
+                && (base.lottie_sticker_message.is_set() || base.audio_sticker_message.is_set());
+            let is_audio = need_audio
+                && (unwrapped.audio_sticker_message.is_set()
+                    || sticker_audio_of(unwrapped).is_some());
+            if !is_wrapped && !is_audio {
                 continue;
             }
             let Some(content @ Content::Sticker { .. }) = classify(&message) else {
@@ -4294,62 +4294,16 @@ impl Worker {
                 }
             }
         }
-        if !failed && let Err(error) = self.archive.set_meta(KEY, "1") {
-            log::warn!("could not mark wrapped sticker migration complete: {error}");
+        if !failed {
+            if need_wrapped && let Err(error) = self.archive.set_meta(WRAPPED_KEY, "1") {
+                log::warn!("could not mark wrapped sticker migration complete: {error}");
+            }
+            if need_audio && let Err(error) = self.archive.set_meta(AUDIO_KEY, "1") {
+                log::warn!("could not mark audio-sticker archive migration complete: {error}");
+            }
         }
         if updated > 0 {
             log::info!("reclassified {updated} archived wrapped stickers");
-            self.emit_chats();
-        }
-    }
-
-    /// Reclassify previously unsupported audio stickers without replaying
-    /// the entire message archive. Raw protobufs retain both sticker and audio keys.
-    fn backfill_audio_stickers(&mut self) {
-        const KEY: &str = "audio_stickers";
-        if self.archive.meta(KEY).ok().flatten().as_deref() == Some("1") {
-            return;
-        }
-        let rows = match self.archive.unsupported_with_raw() {
-            Ok(rows) => rows,
-            Err(error) => {
-                log::warn!("could not read archived audio stickers: {error}");
-                return;
-            }
-        };
-        let mut updated = 0;
-        let mut failed = false;
-        for (chat, id, raw) in rows {
-            let Ok(message) = wa::Message::decode_from_slice(&raw) else {
-                continue;
-            };
-            let base = unwrap_view_once_base(&message);
-            if !base.audio_sticker_message.is_set() && sticker_audio_of(base).is_none() {
-                continue;
-            }
-            let Some(content @ Content::Sticker { .. }) = classify(&message) else {
-                continue;
-            };
-            let Some(old) = self.archive.message(&chat, &id).ok().flatten() else {
-                continue;
-            };
-            if old.edited {
-                continue;
-            }
-            match self.archive.set_content(&chat, &id, &content, false) {
-                Ok(true) => updated += 1,
-                Ok(false) => {}
-                Err(error) => {
-                    log::warn!("could not reclassify archived audio sticker: {error}");
-                    failed = true;
-                }
-            }
-        }
-        if !failed && let Err(error) = self.archive.set_meta(KEY, "1") {
-            log::warn!("could not mark audio-sticker archive migration complete: {error}");
-        }
-        if updated > 0 {
-            log::info!("reclassified {updated} archived audio stickers");
             self.emit_chats();
         }
     }
@@ -12669,10 +12623,12 @@ impl Worker {
             Command::StickerAudioDownloaded { chat, id, result } => {
                 self.sticker_audio_downloads
                     .remove(&(chat.clone(), id.clone()));
-                let result = result.and_then(|path| {
-                    let saved = self.archive.put_sticker_audio_path(&chat, &id, Some(&path));
-                    confirmed_download(path, saved)
-                });
+                let result = result
+                    .and_then(|path| {
+                        let saved = self.archive.put_sticker_audio_path(&chat, &id, Some(&path));
+                        self.record_download(path, saved)
+                    })
+                    .map_err(|error| failure_text(self.locale, &error));
                 self.emit(Event::StickerAudio {
                     chat,
                     message: id,
@@ -14869,43 +14825,15 @@ impl Worker {
         }
     }
 
-    /// Downloads a motion photo's clip or an audio sticker's sound into the
-    /// cache. It is fetched like any attachment: verified, under the size
-    /// limit, and within the deadline.
     fn download_motion(&mut self, chat: ChatId, id: String) {
         let clip = self.archive.motion_clip(&chat, &id).ok().flatten();
         let video = clip
             .and_then(|raw| wa::Message::decode_from_slice(&raw).ok())
-            .and_then(|message| message.video_message.into_option())
-            .map(|video| {
-                let size = video.file_length;
-                (
-                    Box::new(video) as Box<dyn Downloadable + Send>,
-                    size,
-                    "motion",
-                    "video/mp4".to_owned(),
-                    None,
-                )
-            })
-            .or_else(|| {
-                let raw = self.archive.raw(&chat, &id).ok().flatten()?;
-                let message = wa::Message::decode_from_slice(&raw).ok()?;
-                let audio = sticker_audio_of(message.base_message())?.clone();
-                let mime = audio
-                    .mimetype
-                    .clone()
-                    .unwrap_or_else(|| "audio/ogg".to_owned());
-                let size = audio.file_length;
-                Some((
-                    Box::new(audio.clone()) as Box<dyn Downloadable + Send>,
-                    size,
-                    "audio",
-                    mime,
-                    Some(audio),
-                ))
-            });
-        let (client, (video, size, suffix, mime, sound)) = match (self.client.clone(), video) {
-            (Some(client), Some(video)) if !attachment_is_too_large(video.1) => (client, video),
+            .and_then(|message| message.video_message.into_option());
+        let (client, video) = match (self.client.clone(), video) {
+            (Some(client), Some(video)) if !attachment_is_too_large(video.file_length) => {
+                (client, video)
+            }
             (client, video) => {
                 let locale = self.locale;
                 let error = match (client, video) {
@@ -14922,57 +14850,20 @@ impl Worker {
                 return;
             }
         };
-        // An expired sound asks the phone for a fresh copy, as attachments do.
-        let jid = Self::jid_of(&chat);
-        let row = self.archive.message(&chat, &id).ok().flatten();
-        let is_from_me = row.as_ref().is_some_and(|row| row.from_me);
-        let participant = match (&jid, &row) {
-            (Some(jid), Some(row)) if jid.is_group() => Self::jid_of(&row.sender),
-            _ => None,
-        };
+        let size = video.file_length;
         let dir = self.dirs.media_cache_dir();
         let commands = self.commands.clone();
         tokio::spawn(async move {
-            let path = derived_media_path(&dir, &chat, &id, suffix, &mime);
-            let result = with_attachment_deadline(attachment_deadline(size), async {
-                let error = match download_attachment(
-                    &client,
-                    &*video,
-                    &dir,
-                    &path,
-                    ATTACHMENT_DOWNLOAD_LIMIT,
-                )
-                .await
-                {
-                    Ok(path) => return Ok(path),
-                    Err(error) => error,
-                };
-                let (Some(jid), Some(mut audio)) = (jid, sound) else {
-                    return Err(error);
-                };
-                let media_key = audio.media_key.clone().unwrap_or_default();
-                audio.direct_path = Some(
-                    request_reupload(
-                        &client,
-                        &jid,
-                        &id,
-                        participant.as_ref(),
-                        is_from_me,
-                        &media_key,
-                        error,
-                    )
-                    .await?,
-                );
-                audio.url = None;
-                download_attachment(&client, &audio, &dir, &path, ATTACHMENT_DOWNLOAD_LIMIT).await
-            })
+            let path = derived_media_path(&dir, &chat, &id, "motion", "video/mp4");
+            let result = with_attachment_deadline(
+                attachment_deadline(size),
+                download_attachment(&client, &video, &dir, &path, ATTACHMENT_DOWNLOAD_LIMIT),
+            )
             .await;
             let _ = commands.send(Command::MotionDownloaded { chat, id, result });
         });
     }
 
-    /// Downloads an audio sticker's sound clip into the media cache, retrying
-    /// once via media re-upload if the CDN link has expired.
     fn download_sticker_audio(&mut self, chat: ChatId, id: String) {
         if !self
             .sticker_audio_downloads
@@ -14982,28 +14873,30 @@ impl Worker {
         }
         let raw = self.archive.raw(&chat, &id).ok().flatten();
         let message = raw.and_then(|raw| wa::Message::decode_from_slice(&raw).ok());
-        let base = message
+        let audio = message
             .as_ref()
-            .map(|msg| unwrap_view_once_base(msg).clone());
-        let audio = base.as_ref().and_then(sticker_audio_of).cloned();
-        let (client, base, audio) = match (self.client.clone(), base, audio) {
-            (Some(client), Some(base), Some(audio))
-                if !attachment_is_too_large(audio.file_length) =>
-            {
-                (client, base, audio)
+            .and_then(|msg| sticker_audio_of(unwrap_view_once_base(msg)))
+            .cloned();
+        let (client, mut audio) = match (self.client.clone(), audio) {
+            (Some(client), Some(audio)) if !attachment_is_too_large(audio.file_length) => {
+                (client, audio)
             }
-            (client, _, audio) => {
+            (client, audio) => {
                 self.sticker_audio_downloads
                     .remove(&(chat.clone(), id.clone()));
+                let locale = self.locale;
                 let error = match (client, audio) {
-                    (None, _) => "Not connected to WhatsApp",
-                    (_, None) => "Audio sticker sound keys are missing",
-                    _ => ATTACHMENT_LIMIT_ERROR,
-                };
+                    (None, _) => crate::i18n::gettext(locale, "Not connected to WhatsApp"),
+                    (_, None) => {
+                        crate::i18n::gettext(locale, "Audio sticker sound keys are missing")
+                    }
+                    _ => std::borrow::Cow::Owned(attachment_limit_text(locale)),
+                }
+                .into_owned();
                 self.emit(Event::StickerAudio {
                     chat,
                     message: id,
-                    result: Err(error.to_owned()),
+                    result: Err(error),
                 });
                 return;
             }
@@ -15021,74 +14914,41 @@ impl Worker {
             (Some(jid), Some(row)) if jid.is_group() => Self::jid_of(&row.sender),
             _ => None,
         };
-        let mut fresh_base = base;
         let dir = self.dirs.media_cache_dir();
         let commands = self.commands.clone();
         let deadline = attachment_deadline(audio.file_length);
         tokio::spawn(async move {
             let path = media_path(&dir, &chat, &format!("{id}-sticker-audio"), &mime, None);
             let result = with_attachment_deadline(deadline, async {
-                match fetch_attachment(
+                let error = match download_attachment(
                     &client,
                     &audio,
                     &dir,
                     &path,
                     ATTACHMENT_DOWNLOAD_LIMIT,
-                    false,
-                    Some(&path),
-                    None,
                 )
                 .await
                 {
-                    Ok(path) => Ok(path),
-                    Err(error) => {
-                        let text = error.to_string();
-                        let expired = ["403", "404", "410"].iter().any(|code| text.contains(code));
-                        match (&jid, expired && !media_key.is_empty()) {
-                            (Some(jid), true) => {
-                                let target = whatsapp_rust::MessageId::new(&id).and_then(|id| {
-                                    whatsapp_rust::MessageRef::new(
-                                        jid,
-                                        id,
-                                        participant.as_ref(),
-                                        is_from_me,
-                                    )
-                                });
-                                let (Ok(target), Ok(media_key)) =
-                                    (target, <&[u8; 32]>::try_from(media_key.as_slice()))
-                                else {
-                                    return Err(text);
-                                };
-                                let request = MediaReuploadRequest { target, media_key };
-                                match client.media_reupload().request(&request).await {
-                                    Ok(MediaRetryResult::Success { direct_path, .. }) => {
-                                        if let Some(again) = sticker_audio_of_mut(&mut fresh_base) {
-                                            again.direct_path = Some(direct_path);
-                                            again.url = None;
-                                            fetch_attachment(
-                                                &client,
-                                                again,
-                                                &dir,
-                                                &path,
-                                                ATTACHMENT_DOWNLOAD_LIMIT,
-                                                false,
-                                                Some(&path),
-                                                None,
-                                            )
-                                            .await
-                                        } else {
-                                            Err(text)
-                                        }
-                                    }
-                                    Ok(_) | Err(_) => {
-                                        Err("No longer available on WhatsApp's servers".to_owned())
-                                    }
-                                }
-                            }
-                            _ => Err(text),
-                        }
-                    }
-                }
+                    Ok(path) => return Ok(path),
+                    Err(error) => error,
+                };
+                let Some(jid) = jid else {
+                    return Err(error);
+                };
+                audio.direct_path = Some(
+                    request_reupload(
+                        &client,
+                        &jid,
+                        &id,
+                        participant.as_ref(),
+                        is_from_me,
+                        &media_key,
+                        error,
+                    )
+                    .await?,
+                );
+                audio.url = None;
+                download_attachment(&client, &audio, &dir, &path, ATTACHMENT_DOWNLOAD_LIMIT).await
             })
             .await;
             let _ = commands.send(Command::StickerAudioDownloaded { chat, id, result });
@@ -18840,28 +18700,6 @@ fn is_lottie_sticker(base: &wa::Message, sticker: &wa::message::StickerMessage) 
         .as_option()
         .and_then(|wrapper| wrapper.message.as_option())
         .is_some_and(|nested| nested.lottie_sticker_message.is_set())
-}
-
-fn sticker_audio_of_mut(base: &mut wa::Message) -> Option<&mut wa::message::AudioMessage> {
-    let has_nested_audio = sticker_of(base).is_some_and(|sticker| {
-        matches!(
-            sticker.audio,
-            Some(wa::message::sticker_message::Audio::AudioMessage(_))
-        )
-    });
-    if has_nested_audio {
-        if let Some(sticker) = sticker_of_mut(base)
-            && let Some(wa::message::sticker_message::Audio::AudioMessage(audio)) =
-                &mut sticker.audio
-        {
-            return Some(audio);
-        }
-        return None;
-    }
-    base.audio_sticker_message
-        .as_option_mut()
-        .and_then(|wrapper| wrapper.message.as_option_mut())
-        .and_then(|nested| nested.audio_message.as_option_mut())
 }
 
 const MAX_WRAPPER_DEPTH: usize = 16;
@@ -38195,7 +38033,7 @@ mod lottie_sticker_tests {
             .insert_message(&archived, Some(&encoded))
             .unwrap();
 
-        worker.backfill_audio_stickers();
+        worker.backfill_wrapped_stickers();
 
         let upgraded = worker
             .archive
@@ -38247,6 +38085,45 @@ mod lottie_sticker_tests {
             }
         }
         assert!(saw_event, "expected Event::StickerAudio");
+    }
+
+    #[tokio::test]
+    async fn sticker_audio_downloaded_cleans_up_orphan_when_message_removed() {
+        let (mut worker, events, _commands, _runtime) = super::receipt_tests::worker();
+        let chat = "5511999999999@s.whatsapp.net";
+        let dir = worker.dirs.media_cache_dir();
+        std::fs::create_dir_all(&dir).unwrap();
+        let orphan = dir.join("orphan-sticker-audio.ogg");
+        std::fs::write(&orphan, b"audio-bytes").unwrap();
+        worker
+            .sticker_audio_downloads
+            .insert((chat.into(), "missing-sticker".into()));
+
+        worker
+            .handle_command(Command::StickerAudioDownloaded {
+                chat: chat.into(),
+                id: "missing-sticker".into(),
+                result: Ok(orphan.clone()),
+            })
+            .await;
+
+        assert!(!orphan.exists());
+        assert!(
+            !worker
+                .sticker_audio_downloads
+                .contains(&(chat.into(), "missing-sticker".into()))
+        );
+        let saw_error = events.try_iter().any(|event| {
+            matches!(
+                event,
+                Event::StickerAudio {
+                    chat: ref c,
+                    message: ref m,
+                    result: Err(_),
+                } if c == chat && m == "missing-sticker"
+            )
+        });
+        assert!(saw_error);
     }
 }
 
