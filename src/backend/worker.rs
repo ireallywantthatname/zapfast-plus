@@ -14489,29 +14489,10 @@ impl Worker {
             self.preview_downloads.remove(&(chat, id));
             return;
         };
-        let view_once = message.view_once_message.is_set()
-            || message.view_once_message_v2.is_set()
-            || message.view_once_message_v2_extension.is_set()
-            || message
-                .image_message
-                .as_option()
-                .is_some_and(|image| image.view_once.unwrap_or(false));
-        if view_once {
-            self.preview_downloads.remove(&(chat, id));
-            return;
-        }
-        let Some(image_msg) = message.image_message.as_option().cloned() else {
+        let Some(image_msg) = preview_image_message(&message) else {
             self.preview_downloads.remove(&(chat, id));
             return;
         };
-        // Avoid pulling huge multi-dozen-MB images just for a chat preview.
-        if image_msg
-            .file_length
-            .is_some_and(|len| len > 16 * 1024 * 1024)
-        {
-            self.preview_downloads.remove(&(chat, id));
-            return;
-        }
         let commands = self.commands.clone();
         let semaphore = Arc::clone(&self.preview_semaphore);
         tokio::spawn(async move {
@@ -14531,13 +14512,7 @@ impl Worker {
             .and_then(Result::ok);
             let thumbnail = if let Some(bytes) = downloaded {
                 tokio::task::spawn_blocking(move || {
-                    let decoded = image::load_from_memory(&bytes).ok()?;
-                    let small = if decoded.width() > 420 || decoded.height() > 420 {
-                        decoded.thumbnail(420, 420)
-                    } else {
-                        decoded
-                    };
-                    let preview = encode_jpeg(&small, 62).ok()?;
+                    let preview = build_preview_jpeg(&bytes)?;
                     if let Some(parent) = preview_path.parent() {
                         let _ = std::fs::create_dir_all(parent);
                     }
@@ -19018,6 +18993,30 @@ fn unwrap_view_once_base(mut message: &wa::Message) -> &wa::Message {
         }
     }
     message
+}
+
+fn preview_image_message(message: &wa::Message) -> Option<wa::message::ImageMessage> {
+    if is_view_once_message(message) {
+        return None;
+    }
+    let image_msg = message.base_message().image_message.as_option()?;
+    if image_msg
+        .file_length
+        .is_some_and(|len| len > 16 * 1024 * 1024)
+    {
+        return None;
+    }
+    Some(image_msg.clone())
+}
+
+fn build_preview_jpeg(bytes: &[u8]) -> Option<Vec<u8>> {
+    let decoded = crate::bounded_image::decode_photo(bytes).ok()?;
+    let small = if decoded.width() > 420 || decoded.height() > 420 {
+        decoded.thumbnail(420, 420)
+    } else {
+        decoded
+    };
+    encode_jpeg(&small, 62).ok()
 }
 
 fn is_view_once_message(message: &wa::Message) -> bool {
@@ -26868,6 +26867,108 @@ mod tests {
             &incoming.content,
             Content::Image { media, .. } if media.view_once
         ));
+    }
+
+    #[test]
+    fn preview_image_message_unwraps_ephemeral_and_device_sent_and_blocks_view_once() {
+        let make_image = |direct_path: &str, view_once: bool| {
+            let mut img = wa::message::ImageMessage::default();
+            img.mimetype = Some("image/jpeg".into());
+            img.direct_path = Some(direct_path.into());
+            img.file_length = Some(1024);
+            if view_once {
+                img.view_once = Some(true);
+            }
+            let mut inner = wa::Message::default();
+            inner.image_message = MessageField::some(img);
+            inner
+        };
+
+        let mut ephemeral = wa::Message::default();
+        ephemeral.ephemeral_message = MessageField::some({
+            let mut wrapper = wa::message::FutureProofMessage::default();
+            wrapper.message = MessageField::some(make_image("/ephemeral", false));
+            wrapper
+        });
+        assert_eq!(
+            preview_image_message(&ephemeral)
+                .and_then(|img| img.direct_path)
+                .as_deref(),
+            Some("/ephemeral")
+        );
+
+        let mut device_sent = wa::Message::default();
+        device_sent.device_sent_message = MessageField::some({
+            let mut wrapper = wa::message::DeviceSentMessage::default();
+            wrapper.message = MessageField::some({
+                let mut eph = wa::Message::default();
+                eph.ephemeral_message = MessageField::some({
+                    let mut fp = wa::message::FutureProofMessage::default();
+                    fp.message = MessageField::some(make_image("/device-ephemeral", false));
+                    fp
+                });
+                eph
+            });
+            wrapper
+        });
+        assert_eq!(
+            preview_image_message(&device_sent)
+                .and_then(|img| img.direct_path)
+                .as_deref(),
+            Some("/device-ephemeral")
+        );
+
+        let mut wrapped_vo = wa::Message::default();
+        wrapped_vo.ephemeral_message = MessageField::some({
+            let mut fp = wa::message::FutureProofMessage::default();
+            fp.message = MessageField::some({
+                let mut vo = wa::Message::default();
+                vo.view_once_message_v2 = MessageField::some({
+                    let mut vo_fp = wa::message::FutureProofMessage::default();
+                    vo_fp.message = MessageField::some(make_image("/vo", true));
+                    vo_fp
+                });
+                vo
+            });
+            fp
+        });
+        assert!(preview_image_message(&wrapped_vo).is_none());
+    }
+
+    #[test]
+    fn build_preview_jpeg_enforces_bounds_and_applies_exif_orientation() {
+        let mut png = Vec::new();
+        image::DynamicImage::new_rgb8(8, 8)
+            .write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png)
+            .unwrap();
+        let side: u32 = 35_000;
+        png[16..20].copy_from_slice(&side.to_be_bytes());
+        png[20..24].copy_from_slice(&side.to_be_bytes());
+        let mut crc = u32::MAX;
+        for byte in &png[12..29] {
+            crc ^= u32::from(*byte);
+            for _ in 0..8 {
+                crc = (crc >> 1) ^ ((crc & 1).wrapping_neg() & 0xedb8_8320);
+            }
+        }
+        png[29..33].copy_from_slice(&(!crc).to_be_bytes());
+        assert!(build_preview_jpeg(&png).is_none());
+
+        let base_jpeg = encode_jpeg(&image::DynamicImage::new_rgb8(40, 20), 80).unwrap();
+        assert_eq!(&base_jpeg[..2], &[0xFF, 0xD8]);
+        let exif_app1: &[u8] = &[
+            0xFF, 0xE1, 0x00, 0x22, b'E', b'x', b'i', b'f', 0x00, 0x00, b'M', b'M', 0x00, 0x2A,
+            0x00, 0x00, 0x00, 0x08, 0x00, 0x01, 0x01, 0x12, 0x00, 0x03, 0x00, 0x00, 0x00, 0x01,
+            0x00, 0x06, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        ];
+        let mut oriented_jpeg = Vec::with_capacity(base_jpeg.len() + exif_app1.len());
+        oriented_jpeg.extend_from_slice(&base_jpeg[..2]);
+        oriented_jpeg.extend_from_slice(exif_app1);
+        oriented_jpeg.extend_from_slice(&base_jpeg[2..]);
+
+        let preview = build_preview_jpeg(&oriented_jpeg).expect("valid oriented preview");
+        let decoded = image::load_from_memory(&preview).expect("decode preview jpeg");
+        assert_eq!((decoded.width(), decoded.height()), (20, 40));
     }
 
     #[tokio::test]
