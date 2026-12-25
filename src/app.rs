@@ -3460,6 +3460,13 @@ impl App {
             self.recording = None;
             self.camera = None;
             self.player.stop();
+            if self
+                .sticker_audio_wanted
+                .as_ref()
+                .is_some_and(|(chat, _)| chat == id)
+            {
+                self.sticker_audio_wanted = None;
+            }
         }
     }
 
@@ -5821,10 +5828,11 @@ impl App {
                 message,
                 result,
             } => {
-                let wanted = self
-                    .sticker_audio_wanted
-                    .as_ref()
-                    .is_some_and(|(c, m)| *c == chat && *m == message);
+                let wanted = !self.events_hidden
+                    && self
+                        .sticker_audio_wanted
+                        .as_ref()
+                        .is_some_and(|(c, m)| *c == chat && *m == message);
                 let open = !self.events_hidden && self.open_chat.as_deref() == Some(chat.as_str());
                 let locale = self.locale;
                 if let Some(audio) = self.sticker_audio_mut(&chat, &message) {
@@ -10417,7 +10425,7 @@ impl App {
                     // Opening an audio sticker large plays its sound, as on
                     // the phone, unless it already plays or is on its way.
                     if let Some((chat, message, audio)) = &sound
-                        && self.motion_playing != Some((chat.clone(), message.clone()))
+                        && self.sticker_audio_wanted != Some((chat.clone(), message.clone()))
                         && !matches!(
                             self.player.status(message).state,
                             crate::audio::State::Playing
@@ -12384,8 +12392,12 @@ impl App {
                 self.hold_recording_playback();
                 self.voice_wanted = None;
                 self.cancel_sticker_sound();
-                self.voice_chat = self.open_chat.clone();
                 self.voice_clip_chat = self.open_chat.clone();
+                self.voice_chat = if self.voice_is_sticker(&message) {
+                    None
+                } else {
+                    self.open_chat.clone()
+                };
                 self.player
                     .set_speed(self.voice_speed_for(Some(message.as_str())));
                 if let Err(error) = self.player.seek(&message, &path, fraction) {
@@ -15652,6 +15664,7 @@ impl App {
     /// Drops a sticker sound still downloading, so it does not interrupt
     /// a clip the reader chose after it.
     fn cancel_sticker_sound(&mut self) {
+        self.sticker_audio_wanted = None;
         if self
             .motion_playing
             .as_ref()
@@ -15687,10 +15700,23 @@ impl App {
     /// Plays or pauses an audio sticker's sound clip at natural 1x speed
     /// without advancing into subsequent voice notes or sending played receipts.
     fn play_sticker_audio(&mut self, message: String, path: PathBuf) {
+        let is_maker_preview =
+            message == "sticker-maker-live" || message == "sticker-maker-preview";
+        if !is_maker_preview
+            && !self
+                .open_chat
+                .as_ref()
+                .and_then(|chat| self.conversations.get(chat))
+                .is_some_and(|conversation| conversation.message(&message).is_some())
+        {
+            return;
+        }
         self.consume_active_strict_view_once(None);
         self.video.stop();
+        self.hold_recording_playback();
         self.voice_wanted = None;
         self.sticker_audio_wanted = None;
+        self.cancel_sticker_sound();
         self.voice_chat = None;
         self.voice_clip_chat = self.open_chat.clone();
         self.player.set_speed(1.0);
@@ -27692,7 +27718,7 @@ mod tests {
         app.apply(Action::StartRecording, &ctx);
         assert!(app.recording.is_some());
         app.apply_backend_event(
-            Event::Motion {
+            Event::StickerAudio {
                 chat: chat.into(),
                 message: "sticker".into(),
                 result: Ok("/sound.ogg".into()),
@@ -27700,9 +27726,10 @@ mod tests {
             true,
         );
         assert!(
-            !app.actions
-                .iter()
-                .any(|action| matches!(action, Action::PlayVoice { .. })),
+            !app.actions.iter().any(|action| matches!(
+                action,
+                Action::PlayVoice { .. } | Action::PlayStickerAudio { .. }
+            )),
             "a pending sticker sound does not start playing while recording"
         );
     }
@@ -30849,18 +30876,17 @@ mod tests {
             app.recording = Some(Recorder::paused_rehearsal());
             app.apply(action, &ctx);
             app.apply_backend_event(
-                Event::Motion {
+                Event::StickerAudio {
                     chat: chat.into(),
                     message: "sticker".into(),
                     result: Ok("/sound.ogg".into()),
                 },
                 true,
             );
-            assert!(
-                !app.actions
-                    .iter()
-                    .any(|action| matches!(action, Action::PlayVoice { .. }))
-            );
+            assert!(!app.actions.iter().any(|action| matches!(
+                action,
+                Action::PlayVoice { .. } | Action::PlayStickerAudio { .. }
+            )));
         }
     }
 
@@ -34296,9 +34322,10 @@ mod tests {
             message(chat, "video", 2),
         ];
         app.apply(
-            Action::ToggleMotion {
+            Action::DownloadStickerAudio {
                 chat: chat.into(),
                 message: "sticker".into(),
+                play: true,
             },
             ctx,
         );
@@ -34319,13 +34346,17 @@ mod tests {
             &ctx,
         );
         app.apply_backend_event(
-            Event::Motion {
+            Event::StickerAudio {
                 chat: chat.into(),
                 message: "sticker".into(),
                 result: Ok("/sound.ogg".into()),
             },
             true,
         );
+        assert!(!app.actions.iter().any(|action| matches!(
+            action,
+            Action::PlayVoice { .. } | Action::PlayStickerAudio { .. }
+        )));
         app.apply_actions(&ctx);
         assert_eq!(
             app.player.status("sticker").state,
@@ -34347,7 +34378,6 @@ mod tests {
             media.path = Some(picture.clone());
             audio.as_mut().unwrap().state = MediaState::Downloading;
         }
-        // The video drops the older request, and the large view asks again.
         app.apply(
             Action::PlayVideo {
                 message: "video".into(),
@@ -34358,17 +34388,17 @@ mod tests {
         app.apply(Action::PreviewSticker(picture), &ctx);
         app.apply_actions(&ctx);
         app.apply_backend_event(
-            Event::Motion {
+            Event::StickerAudio {
                 chat: chat.into(),
                 message: "sticker".into(),
                 result: Ok("/sound.ogg".into()),
             },
             true,
         );
-        // Playing it needs a sound device, so the action stands in for it.
-        assert!(app.actions.iter().any(
-            |action| matches!(action, Action::PlayVoice { message, .. } if message == "sticker")
-        ));
+        assert!(app.actions.iter().any(|action| matches!(
+            action,
+            Action::PlayStickerAudio { message, .. } if message == "sticker"
+        )));
     }
 
     #[test]
@@ -34377,7 +34407,7 @@ mod tests {
         let chat = "1@s.whatsapp.net";
         let mut app = app_fetching_a_sticker_sound(chat, &ctx);
         app.apply_backend_event(
-            Event::Motion {
+            Event::StickerAudio {
                 chat: chat.into(),
                 message: "sticker".into(),
                 result: Ok("/sound.ogg".into()),
@@ -34400,9 +34430,6 @@ mod tests {
         let chat = "1@s.whatsapp.net";
         let sticker = audio_sticker(chat, "sticker", Some("/sound.ogg"));
         let audio = sticker.content.sticker_audio().unwrap();
-        // Resuming would play the sound from where the voice bar paused it,
-        // while the picture starts over. Playing it needs a sound device, so
-        // the action stands in for it.
         let action = crate::ui::conversation::sound_action(
             chat,
             "sticker",
@@ -34410,6 +34437,135 @@ mod tests {
             crate::audio::State::Paused,
         );
         assert!(matches!(action, Action::SeekVoice { fraction, .. } if fraction == 0.0));
+    }
+
+    #[test]
+    fn previewing_an_undownloaded_audio_sticker_downloads_and_auto_plays() {
+        let ctx = egui::Context::default();
+        let chat = "1@s.whatsapp.net";
+        let mut app = app();
+        let (backend, mut commands) = Backend::recording();
+        app.backend = backend;
+        app.chats.push(Chat::new(chat.into(), "Ada".into()));
+        app.open_chat(chat.into());
+        while commands.try_recv().is_ok() {}
+        let directory = tempfile::tempdir().unwrap();
+        let picture = directory.path().join("sticker.webp");
+        std::fs::write(&picture, b"").unwrap();
+        let mut sticker = audio_sticker(chat, "sticker", None);
+        if let Content::Sticker { media, .. } = &mut sticker.content {
+            media.path = Some(picture.clone());
+        }
+        app.conversations.entry(chat.into()).or_default().messages = vec![sticker];
+
+        app.apply(Action::PreviewSticker(picture), &ctx);
+        app.apply_actions(&ctx);
+
+        let sent: Vec<Command> = std::iter::from_fn(|| commands.try_recv().ok()).collect();
+        assert_eq!(sent.len(), 1);
+        assert!(matches!(
+            &sent[0],
+            Command::DownloadStickerAudio { chat: c, message }
+                if c == chat && message == "sticker"
+        ));
+        assert!(matches!(
+            app.conversations[chat].messages[0]
+                .content
+                .sticker_audio()
+                .unwrap()
+                .state,
+            MediaState::Downloading
+        ));
+
+        let audio = app.conversations[chat].messages[0]
+            .content
+            .sticker_audio()
+            .unwrap()
+            .clone();
+        let click = crate::ui::conversation::sound_action(
+            chat,
+            "sticker",
+            &audio,
+            crate::audio::State::Idle,
+        );
+        app.apply(click, &ctx);
+        app.apply_actions(&ctx);
+        assert!(commands.try_recv().is_err());
+
+        let sound_path = PathBuf::from("/sound.ogg");
+        app.apply_backend_event(
+            Event::StickerAudio {
+                chat: chat.into(),
+                message: "sticker".into(),
+                result: Ok(sound_path.clone()),
+            },
+            true,
+        );
+        let updated = app.conversations[chat].messages[0]
+            .content
+            .sticker_audio()
+            .unwrap();
+        assert_eq!(updated.path.as_ref(), Some(&sound_path));
+        assert!(matches!(updated.state, MediaState::Idle));
+        assert!(app.actions.iter().any(|action| matches!(
+            action,
+            Action::PlayStickerAudio { message, path }
+                if message == "sticker" && path == &sound_path
+        )));
+    }
+
+    #[test]
+    fn sound_action_dispatches_download_play_and_stop_for_audio_stickers() {
+        let chat = "1@s.whatsapp.net";
+        let undownloaded = audio_sticker(chat, "sticker", None);
+        let audio = undownloaded.content.sticker_audio().unwrap();
+        assert!(matches!(
+            crate::ui::conversation::sound_action(chat, "sticker", audio, crate::audio::State::Idle),
+            Action::DownloadStickerAudio { chat: c, message, play: true }
+                if c == chat && message == "sticker"
+        ));
+
+        let downloaded = audio_sticker(chat, "sticker", Some("/sound.ogg"));
+        let audio = downloaded.content.sticker_audio().unwrap();
+        assert!(matches!(
+            crate::ui::conversation::sound_action(chat, "sticker", audio, crate::audio::State::Idle),
+            Action::SeekVoice { message, path, fraction }
+                if message == "sticker"
+                    && path == std::path::Path::new("/sound.ogg")
+                    && fraction == 0.0
+        ));
+        assert!(matches!(
+            crate::ui::conversation::sound_action(
+                chat,
+                "sticker",
+                audio,
+                crate::audio::State::Playing,
+            ),
+            Action::StopVoice
+        ));
+
+        let ctx = egui::Context::default();
+        let mut app = app();
+        app.chats.push(Chat::new(chat.into(), "Ada".into()));
+        app.apply(Action::SetVoiceSpeed(2.0), &ctx);
+        app.open_chat(chat.into());
+        app.conversations.entry(chat.into()).or_default().messages = vec![downloaded];
+        app.voice_chat = Some(chat.into());
+        app.apply(
+            Action::SeekVoice {
+                message: "sticker".into(),
+                path: PathBuf::from("/sound.ogg"),
+                fraction: 0.0,
+            },
+            &ctx,
+        );
+        assert_eq!(app.player.speed(), 1.0);
+        assert_eq!(app.voice_chat, None);
+
+        app.player.hold_playing("sticker");
+        app.apply(Action::StopVoice, &ctx);
+        assert_eq!(app.player.current(), None);
+        assert_eq!(app.sticker_audio_wanted, None);
     }
 
     #[test]

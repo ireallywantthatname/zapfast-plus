@@ -12631,9 +12631,10 @@ pub(crate) fn sound_action(
             path: path.clone(),
             fraction: 0.0,
         },
-        None => Action::ToggleMotion {
+        None => Action::DownloadStickerAudio {
             chat: chat.to_owned(),
             message: message.to_owned(),
+            play: true,
         },
     }
 }
