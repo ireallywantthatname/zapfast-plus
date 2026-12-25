@@ -5381,6 +5381,14 @@ impl Worker {
                 line.entry(chat.clone()).or_insert(last);
             }
         }
+        if let Some(lid_deferred) = self.deferred_receipts.remove(&lid_chat) {
+            let entry = self.deferred_receipts.entry(chat.clone()).or_default();
+            for item in lid_deferred {
+                if !entry.iter().any(|existing| existing.0 == item.0) {
+                    entry.push(item);
+                }
+            }
+        }
         let blocks_changed = self.blocklist.ids.as_mut().is_some_and(|ids| {
             let removed = ids.remove(&lid_chat);
             if removed {
@@ -12039,9 +12047,9 @@ impl Worker {
                         .remove(&canonical)
                         .or_else(|| self.deferred_receipts.remove(&chat))
                 {
-                    let _ = self.archive.queue_read_sync(&chat);
+                    let _ = self.archive.queue_read_sync(&canonical);
                     self.pump_read_sync();
-                    self.send_read_receipts(chat, ids, true);
+                    self.send_read_receipts(canonical, ids, true);
                 }
             }
             Command::PublishStatusText {
@@ -14224,7 +14232,8 @@ impl Worker {
         if row.unread == 0 && !row.marked_unread {
             return;
         }
-        let suppress_read_sync = hide_blue || hide_second || self.gb.read_receipts_on_reply;
+        let suppress_read_sync =
+            hide_blue || hide_second || (defer_receipts && self.gb.read_receipts_on_reply);
         if !suppress_read_sync {
             let _ = self.archive.queue_read_sync(&chat);
             self.pump_read_sync();
@@ -39277,6 +39286,100 @@ mod ghost_mode_tests {
                 receipts: true,
             })
             .await;
+    }
+
+    #[tokio::test]
+    async fn read_receipts_on_reply_still_syncs_read_when_not_deferred() {
+        const CHAT: &str = "5511999990010@s.whatsapp.net";
+        let (mut worker, _events, _inbox, _wa) = receipt_tests::worker();
+        worker.gb.read_receipts_on_reply = true;
+        worker.store_message(incoming_msg(CHAT, "m1", 100), None, None);
+
+        worker
+            .handle_command(Command::MarkRead {
+                chat: CHAT.into(),
+                receipts: false,
+                defer_receipts: false,
+            })
+            .await;
+        assert!(worker.deferred_receipts.is_empty());
+        assert_eq!(
+            worker.archive.pending_reads().unwrap(),
+            vec![(CHAT.into(), 100)]
+        );
+
+        worker.archive.finish_read_sync(CHAT, 100).unwrap();
+        worker.store_message(incoming_msg(CHAT, "m2", 200), None, None);
+
+        worker
+            .handle_command(Command::MarkRead {
+                chat: CHAT.into(),
+                receipts: false,
+                defer_receipts: true,
+            })
+            .await;
+        assert_eq!(worker.deferred_receipts.get(CHAT).map(Vec::len), Some(1));
+        assert!(worker.archive.pending_reads().unwrap().is_empty());
+
+        worker
+            .handle_command(Command::FlushDeferredReceipts(CHAT.into()))
+            .await;
+        assert!(worker.deferred_receipts.is_empty());
+        assert_eq!(
+            worker.archive.pending_reads().unwrap(),
+            vec![(CHAT.into(), 200)]
+        );
+    }
+
+    #[tokio::test]
+    async fn learn_lid_migrates_and_deduplicates_deferred_receipts() {
+        const LID_USER: &str = "112233445566";
+        const PN_USER: &str = "5511999990011";
+        const LID_CHAT: &str = "112233445566@lid";
+        const PN_CHAT: &str = "5511999990011@s.whatsapp.net";
+
+        let (mut worker, _events, _inbox, _wa) = receipt_tests::worker();
+        worker.gb.read_receipts_on_reply = true;
+        worker.store_message(incoming_msg(LID_CHAT, "m1", 100), None, None);
+        worker.store_message(incoming_msg(LID_CHAT, "m2", 150), None, None);
+        worker
+            .handle_command(Command::MarkRead {
+                chat: LID_CHAT.into(),
+                receipts: false,
+                defer_receipts: true,
+            })
+            .await;
+        assert_eq!(
+            worker.deferred_receipts.get(LID_CHAT).map(Vec::len),
+            Some(2)
+        );
+
+        worker
+            .deferred_receipts
+            .entry(PN_CHAT.into())
+            .or_default()
+            .push(("m2".into(), PN_CHAT.into()));
+
+        worker.learn_lid(LID_USER, PN_USER);
+
+        assert!(!worker.deferred_receipts.contains_key(LID_CHAT));
+        let migrated = worker
+            .deferred_receipts
+            .get(PN_CHAT)
+            .expect("deferred receipts migrated to canonical phone chat");
+        let ids: Vec<&str> = migrated.iter().map(|(id, _)| id.as_str()).collect();
+        assert_eq!(ids.len(), 2);
+        assert!(ids.contains(&"m1"));
+        assert!(ids.contains(&"m2"));
+
+        worker
+            .handle_command(Command::FlushDeferredReceipts(PN_CHAT.into()))
+            .await;
+        assert!(worker.deferred_receipts.is_empty());
+        assert_eq!(
+            worker.archive.pending_reads().unwrap(),
+            vec![(PN_CHAT.into(), 150)]
+        );
     }
 
     #[tokio::test]
