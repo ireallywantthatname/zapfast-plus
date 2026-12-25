@@ -107,6 +107,22 @@ fn status_audience(
     }
 }
 
+pub(super) fn status_text_raw(
+    text: &str,
+    background_argb: u32,
+    font: wa::message::extended_text_message::FontType,
+) -> Vec<u8> {
+    let mut proto = wa::Message::default();
+    proto.extended_text_message = MessageField::some({
+        let mut ext = wa::message::ExtendedTextMessage::default();
+        ext.text = Some(text.to_owned());
+        ext.background_argb = Some(background_argb);
+        ext.font = Some(font);
+        ext
+    });
+    proto.encode_to_vec()
+}
+
 impl Worker {
     /// Reads the live statuses from the archive and hands them to the
     /// Updates page. Statuses older than their 24 hours are forgotten first.
@@ -391,13 +407,15 @@ impl Worker {
             let command = match result {
                 Ok(sent) => Command::StatusPosted {
                     session,
-                    attempt,
+                    attempt: Some(attempt),
                     id: sent.message_id.to_string(),
                     content: Content::Text {
                         text: text_for_file,
                         preview: None,
                     },
                     background: Some(background),
+                    raw: None,
+                    timestamp: None,
                 },
                 Err(error) => Command::StatusFailed {
                     session,
@@ -449,7 +467,7 @@ impl Worker {
                     let size = std::fs::metadata(&path).map(|meta| meta.len()).unwrap_or(0);
                     Command::StatusPosted {
                         session,
-                        attempt,
+                        attempt: Some(attempt),
                         id: sent.message_id.to_string(),
                         content: Content::Image {
                             caption,
@@ -466,6 +484,8 @@ impl Worker {
                             motion: None,
                         },
                         background: None,
+                        raw: None,
+                        timestamp: None,
                     }
                 }
                 Err(error) => Command::StatusFailed {
@@ -481,16 +501,18 @@ impl Worker {
     /// Files a status we posted, so it shows among our own updates.
     pub(super) fn status_posted(
         &mut self,
-        attempt: u64,
+        attempt: Option<u64>,
         id: String,
         content: Content,
         background: Option<u32>,
+        raw: Option<Vec<u8>>,
+        timestamp: Option<i64>,
     ) {
         let status = StatusUpdate {
             id,
             sender: self.me(),
             sender_name: self.me_name.clone(),
-            timestamp: crate::util::now(),
+            timestamp: timestamp.unwrap_or_else(crate::util::now),
             from_me: true,
             content,
             background,
@@ -499,8 +521,14 @@ impl Worker {
         };
         if let Err(error) = self.archive.put_status(&status) {
             log::warn!("could not store our status update: {error}");
+        } else if let Some(raw) = raw
+            && let Err(error) = self.archive.set_status_raw(&status.id, &raw)
+        {
+            log::warn!("could not store our status update's raw message: {error}");
         }
-        self.emit(Event::StatusPosted { attempt });
+        if let Some(attempt) = attempt {
+            self.emit(Event::StatusPosted { attempt });
+        }
         self.emit_statuses();
     }
 

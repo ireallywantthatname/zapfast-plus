@@ -10144,11 +10144,13 @@ impl Worker {
                 id,
                 content,
                 background,
+                raw,
+                timestamp,
             } => {
                 // A post that finished after a logout belongs to the account
                 // that went away, not the one linked now.
                 if session == self.account_session {
-                    self.status_posted(attempt, id, content, background);
+                    self.status_posted(attempt, id, content, background, raw, timestamp);
                 }
             }
             Command::StatusDownloaded {
@@ -16827,18 +16829,24 @@ impl Worker {
 
         let mut all_local: Vec<Jid> = Vec::new();
         let mut all_seen: HashSet<String> = HashSet::new();
-        if let Ok(contacts) = self.archive.contacts() {
-            for contact in contacts {
+        for contact in self.contacts.values() {
+            if contact.saved {
                 push_unique(&mut all_local, &mut all_seen, &contact.id);
             }
         }
-        if let Ok(chats) = self.archive.chats() {
-            for chat in chats {
-                if chat.kind == ChatKind::Direct {
-                    push_unique(&mut all_local, &mut all_seen, &chat.id);
+        if let Ok(contacts) = self.archive.contacts() {
+            for contact in contacts {
+                let saved = self
+                    .contacts
+                    .get(&contact.id)
+                    .or_else(|| self.contacts.get(&self.canonical_str(&contact.id)))
+                    .map_or(contact.saved, |cached| cached.saved);
+                if saved {
+                    push_unique(&mut all_local, &mut all_seen, &contact.id);
                 }
             }
         }
+        all_local.sort_by_key(ToString::to_string);
 
         match audience.mode {
             crate::gb::StatusAudienceMode::OnlyShareWith => {
@@ -16984,6 +16992,8 @@ impl Worker {
         let bg = background_argb.unwrap_or(0xFF1E6E4F);
         let text = trimmed.to_owned();
         let me = self.me();
+        let session = self.account_session;
+        let commands = self.commands.clone();
         let events = self.events.clone();
         let waker = self.waker.clone();
         self.status_publish_task = Some(tokio::spawn(async move {
@@ -17007,25 +17017,37 @@ impl Worker {
                 waker: waker.clone(),
                 sent: false,
             };
+            let font = wa::message::extended_text_message::FontType::SYSTEM;
             let options = whatsapp_rust::StatusSendOptions::default().with_privacy(privacy);
             let result = match tokio::time::timeout(
                 Duration::from_secs(90),
-                client.status().send_text(
-                    &text,
-                    bg,
-                    wa::message::extended_text_message::FontType::SYSTEM,
-                    &recipients,
-                    options,
-                ),
+                client
+                    .status()
+                    .send_text(&text, bg, font, &recipients, options),
             )
             .await
             {
                 Ok(Ok(sent)) => {
+                    let id = sent.message_id.to_string();
+                    let timestamp = crate::util::now();
+                    let raw = statuses::status_text_raw(&text, bg, font);
+                    let _ = commands.send(Command::StatusPosted {
+                        session,
+                        attempt: None,
+                        id: id.clone(),
+                        content: Content::Text {
+                            text: text.clone(),
+                            preview: None,
+                        },
+                        background: Some(bg),
+                        raw: Some(raw),
+                        timestamp: Some(timestamp),
+                    });
                     let _ = events.send(Event::StatusUpdate(crate::gb::StatusEntry {
-                        id: sent.message_id.to_string(),
+                        id,
                         sender: me,
                         sender_name: Some("You".to_owned()),
-                        timestamp: crate::util::now(),
+                        timestamp,
                         kind: crate::gb::StatusKind::Text,
                         text: Some(text),
                         media_path: None,
@@ -17071,6 +17093,8 @@ impl Worker {
         }
         let caption = caption.filter(|c| !c.trim().is_empty());
         let me = self.me();
+        let session = self.account_session;
+        let commands = self.commands.clone();
         let status_dir = self.dirs.media_cache_dir().join("statuses");
         let events = self.events.clone();
         let waker = self.waker.clone();
@@ -17156,6 +17180,7 @@ impl Worker {
                             video.height = Some(clip.height);
                             video.seconds = Some(clip.seconds);
                         }
+                        let raw = msg.encode_to_vec();
                         let sent = tokio::time::timeout(
                             Duration::from_secs(90),
                             client.status().send_raw(msg, &recipients, options.clone()),
@@ -17164,6 +17189,7 @@ impl Worker {
                         .map_err(|_| "Timed out while publishing status video.".to_owned())?
                         .map_err(|error| error.to_string())?;
                         let id = sent.message_id.to_string();
+                        let timestamp = crate::util::now();
                         let safe_id: String = id
                             .chars()
                             .map(|c| if c.is_ascii_alphanumeric() { c } else { '_' })
@@ -17176,11 +17202,35 @@ impl Worker {
                         } else {
                             None
                         };
+                        let _ = commands.send(Command::StatusPosted {
+                            session,
+                            attempt: None,
+                            id: id.clone(),
+                            content: Content::Video {
+                                caption: clip_caption.clone(),
+                                media: Media {
+                                    mime: "video/mp4".to_owned(),
+                                    size: clip_size,
+                                    width: Some(clip.width),
+                                    height: Some(clip.height),
+                                    album: None,
+                                    path: saved_path.clone(),
+                                    state: Default::default(),
+                                    view_once: false,
+                                },
+                                seconds: Some(clip.seconds),
+                                gif: false,
+                                note: false,
+                            },
+                            background: None,
+                            raw: Some(raw),
+                            timestamp: Some(timestamp),
+                        });
                         let _ = events.send(Event::StatusUpdate(crate::gb::StatusEntry {
                             id,
                             sender: me.clone(),
                             sender_name: Some("You".to_owned()),
-                            timestamp: crate::util::now(),
+                            timestamp,
                             kind: crate::gb::StatusKind::Video,
                             text: clip_caption,
                             media_path: saved_path,
@@ -17210,6 +17260,7 @@ impl Worker {
                     .map_err(|_| "Timed out while preparing status image.".to_owned())?
                     .map_err(|error| error.to_string())??;
                     let jpeg_for_cache = prepared.jpeg_bytes.clone();
+                    let image_size = jpeg_for_cache.len() as u64;
                     let upload = tokio::time::timeout(
                         Duration::from_secs(90),
                         client.upload(
@@ -17233,6 +17284,7 @@ impl Worker {
                         image.width = Some(prepared.width);
                         image.height = Some(prepared.height);
                     }
+                    let raw = msg.encode_to_vec();
                     let sent = tokio::time::timeout(
                         Duration::from_secs(90),
                         client.status().send_raw(msg, &recipients, options),
@@ -17241,6 +17293,7 @@ impl Worker {
                     .map_err(|_| "Timed out while publishing status image.".to_owned())?
                     .map_err(|error| error.to_string())?;
                     let id = sent.message_id.to_string();
+                    let timestamp = crate::util::now();
                     let safe_id: String = id
                         .chars()
                         .map(|c| if c.is_ascii_alphanumeric() { c } else { '_' })
@@ -17255,11 +17308,33 @@ impl Worker {
                     } else {
                         None
                     };
+                    let _ = commands.send(Command::StatusPosted {
+                        session,
+                        attempt: None,
+                        id: id.clone(),
+                        content: Content::Image {
+                            caption: caption.clone(),
+                            media: Media {
+                                mime: "image/jpeg".to_owned(),
+                                size: image_size,
+                                width: Some(prepared.width),
+                                height: Some(prepared.height),
+                                album: None,
+                                path: saved_path.clone(),
+                                state: Default::default(),
+                                view_once: false,
+                            },
+                            motion: None,
+                        },
+                        background: None,
+                        raw: Some(raw),
+                        timestamp: Some(timestamp),
+                    });
                     let _ = events.send(Event::StatusUpdate(crate::gb::StatusEntry {
                         id,
                         sender: me,
                         sender_name: Some("You".to_owned()),
-                        timestamp: crate::util::now(),
+                        timestamp,
                         kind: crate::gb::StatusKind::Image,
                         text: caption,
                         media_path: saved_path,
@@ -29179,6 +29254,254 @@ mod receipt_tests {
             .unwrap();
         assert_eq!(privacy, StatusPrivacySetting::DenyList);
         assert_eq!(recipients, vec![c1.parse::<Jid>().unwrap()]);
+    }
+
+    #[test]
+    fn resolve_status_recipients_excludes_unsaved_contacts_and_direct_chats() {
+        use wa::sync_action_value::StatusPrivacyAction;
+        use wa::sync_action_value::status_privacy_action::StatusDistributionMode;
+        use whatsapp_rust::StatusPrivacySetting;
+
+        let (mut worker, _events, _inbox, _wa) = worker();
+        let saved_one = "15550000001@s.whatsapp.net";
+        let saved_two = "15550000002@s.whatsapp.net";
+        let unsaved_group_member = "15550000003@s.whatsapp.net";
+        let unsaved_direct_chat = "15550000004@s.whatsapp.net";
+        let removed_contact = "15550000005@s.whatsapp.net";
+
+        for id in [saved_one, saved_two, removed_contact] {
+            let contact = crate::model::Contact {
+                id: id.into(),
+                saved: true,
+                ..Default::default()
+            };
+            worker.archive.upsert_contact(&contact).unwrap();
+            worker.contacts.insert(id.into(), contact);
+        }
+        worker.on_contact_removed(&removed_contact.parse::<Jid>().unwrap());
+
+        let unsaved = crate::model::Contact {
+            id: unsaved_group_member.into(),
+            push_name: Some("Group Member".into()),
+            saved: false,
+            ..Default::default()
+        };
+        worker.archive.upsert_contact(&unsaved).unwrap();
+        worker.contacts.insert(unsaved_group_member.into(), unsaved);
+
+        worker
+            .archive
+            .upsert_chat(&Chat::new(unsaved_direct_chat.into(), "Stranger".into()))
+            .unwrap();
+
+        let expected_saved = vec![
+            saved_one.parse::<Jid>().unwrap(),
+            saved_two.parse::<Jid>().unwrap(),
+        ];
+
+        let (recipients, privacy) = worker
+            .resolve_status_recipients_with_audience(
+                None,
+                crate::gb::StatusAudienceSpec {
+                    mode: crate::gb::StatusAudienceMode::Contacts,
+                    jids: Vec::new(),
+                },
+            )
+            .unwrap();
+        assert_eq!(privacy, StatusPrivacySetting::Contacts);
+        assert_eq!(recipients, expected_saved);
+
+        let (recipients, privacy) = worker
+            .resolve_status_recipients_with_audience(
+                None,
+                crate::gb::StatusAudienceSpec {
+                    mode: crate::gb::StatusAudienceMode::Exclude,
+                    jids: vec![saved_two.into()],
+                },
+            )
+            .unwrap();
+        assert_eq!(privacy, StatusPrivacySetting::DenyList);
+        assert_eq!(recipients, vec![saved_one.parse::<Jid>().unwrap()]);
+
+        let mut phone_contacts = StatusPrivacyAction::default();
+        phone_contacts.mode = Some(StatusDistributionMode::CONTACTS.into());
+        let (recipients, privacy) = worker
+            .resolve_status_recipients_with_audience(
+                Some(&phone_contacts),
+                crate::gb::StatusAudienceSpec {
+                    mode: crate::gb::StatusAudienceMode::Default,
+                    jids: Vec::new(),
+                },
+            )
+            .unwrap();
+        assert_eq!(privacy, StatusPrivacySetting::Contacts);
+        assert_eq!(recipients, expected_saved);
+
+        let mut phone_deny = StatusPrivacyAction::default();
+        phone_deny.mode = Some(StatusDistributionMode::DENY_LIST.into());
+        phone_deny.user_jid = vec![saved_two.into()];
+        let (recipients, privacy) = worker
+            .resolve_status_recipients_with_audience(
+                Some(&phone_deny),
+                crate::gb::StatusAudienceSpec {
+                    mode: crate::gb::StatusAudienceMode::Default,
+                    jids: Vec::new(),
+                },
+            )
+            .unwrap();
+        assert_eq!(privacy, StatusPrivacySetting::DenyList);
+        assert_eq!(recipients, vec![saved_one.parse::<Jid>().unwrap()]);
+
+        let (recipients, privacy) = worker
+            .resolve_status_recipients_with_audience(
+                None,
+                crate::gb::StatusAudienceSpec {
+                    mode: crate::gb::StatusAudienceMode::OnlyShareWith,
+                    jids: vec![unsaved_direct_chat.into()],
+                },
+            )
+            .unwrap();
+        assert_eq!(privacy, StatusPrivacySetting::AllowList);
+        assert_eq!(
+            recipients,
+            vec![unsaved_direct_chat.parse::<Jid>().unwrap()]
+        );
+
+        let mut phone_allow = StatusPrivacyAction::default();
+        phone_allow.mode = Some(StatusDistributionMode::ALLOW_LIST.into());
+        phone_allow.user_jid = vec![unsaved_direct_chat.into()];
+        let (recipients, privacy) = worker
+            .resolve_status_recipients_with_audience(
+                Some(&phone_allow),
+                crate::gb::StatusAudienceSpec {
+                    mode: crate::gb::StatusAudienceMode::Default,
+                    jids: Vec::new(),
+                },
+            )
+            .unwrap();
+        assert_eq!(privacy, StatusPrivacySetting::AllowList);
+        assert_eq!(
+            recipients,
+            vec![unsaved_direct_chat.parse::<Jid>().unwrap()]
+        );
+    }
+
+    #[tokio::test]
+    async fn published_gb_status_persists_to_archive_and_emits_statuses() {
+        let (mut worker, events, _inbox, _wa) = worker();
+        let now = crate::util::now();
+        let bg = 0xFF1E6E4F;
+        let text_raw = statuses::status_text_raw(
+            "Hello from status",
+            bg,
+            wa::message::extended_text_message::FontType::SYSTEM,
+        );
+        worker
+            .handle_command(Command::StatusPosted {
+                session: worker.account_session,
+                attempt: None,
+                id: "gb-text-1".into(),
+                content: Content::Text {
+                    text: "Hello from status".into(),
+                    preview: None,
+                },
+                background: Some(bg),
+                raw: Some(text_raw.clone()),
+                timestamp: Some(now),
+            })
+            .await;
+
+        let mut img_proto = wa::Message::default();
+        let mut image = wa::message::ImageMessage::default();
+        image.mimetype = Some("image/jpeg".into());
+        image.caption = Some("Photo caption".into());
+        img_proto.image_message = MessageField::some(image);
+        let img_raw = img_proto.encode_to_vec();
+        let img_path = PathBuf::from("/tmp/gb-img-1.jpg");
+        worker
+            .handle_command(Command::StatusPosted {
+                session: worker.account_session,
+                attempt: None,
+                id: "gb-img-1".into(),
+                content: Content::Image {
+                    caption: Some("Photo caption".into()),
+                    media: Media {
+                        mime: "image/jpeg".into(),
+                        size: 1234,
+                        width: Some(1080),
+                        height: Some(1920),
+                        album: None,
+                        path: Some(img_path.clone()),
+                        state: Default::default(),
+                        view_once: false,
+                    },
+                    motion: None,
+                },
+                background: None,
+                raw: Some(img_raw.clone()),
+                timestamp: Some(now + 1),
+            })
+            .await;
+
+        worker
+            .handle_command(Command::StatusPosted {
+                session: worker.account_session + 1,
+                attempt: None,
+                id: "stale-session-status".into(),
+                content: Content::Text {
+                    text: "Should be ignored".into(),
+                    preview: None,
+                },
+                background: Some(bg),
+                raw: None,
+                timestamp: Some(now + 2),
+            })
+            .await;
+
+        let archived = worker.archive.statuses().unwrap();
+        assert_eq!(archived.len(), 2);
+        let archived_img = archived.iter().find(|s| s.id == "gb-img-1").unwrap();
+        assert!(archived_img.from_me);
+        assert!(archived_img.viewed);
+        assert_eq!(archived_img.sender, worker.me());
+        assert_eq!(archived_img.timestamp, now + 1);
+        assert_eq!(
+            archived_img.content.media().and_then(|m| m.path.as_ref()),
+            Some(&img_path)
+        );
+        assert_eq!(
+            worker.archive.status_raw("gb-img-1").unwrap(),
+            Some(img_raw)
+        );
+
+        let archived_text = archived.iter().find(|s| s.id == "gb-text-1").unwrap();
+        assert!(archived_text.from_me);
+        assert!(archived_text.viewed);
+        assert_eq!(archived_text.sender, worker.me());
+        assert_eq!(archived_text.background, Some(bg));
+        assert_eq!(archived_text.timestamp, now);
+        assert_eq!(
+            worker.archive.status_raw("gb-text-1").unwrap(),
+            Some(text_raw)
+        );
+
+        let emitted: Vec<_> = events.try_iter().collect();
+        assert!(
+            !emitted
+                .iter()
+                .any(|event| matches!(event, Event::StatusPosted { .. }))
+        );
+        let last_statuses = emitted
+            .iter()
+            .rev()
+            .find_map(|event| match event {
+                Event::Statuses(list) => Some(list),
+                _ => None,
+            })
+            .expect("Event::Statuses emitted");
+        assert_eq!(last_statuses.len(), 2);
+        assert!(last_statuses.iter().any(|s| s.id == "gb-text-1"));
+        assert!(last_statuses.iter().any(|s| s.id == "gb-img-1"));
     }
 
     #[test]

@@ -679,10 +679,12 @@ pub enum Command {
     /// Internal: a status we posted went out, under `session`.
     StatusPosted {
         session: u64,
-        attempt: u64,
+        attempt: Option<u64>,
         id: String,
         content: Content,
         background: Option<u32>,
+        raw: Option<Vec<u8>>,
+        timestamp: Option<i64>,
     },
     /// Internal: a status picture or video finished downloading, or failed,
     /// under `session`.
