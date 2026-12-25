@@ -713,6 +713,32 @@ impl<W: Seek> Seek for LimitedWriter<W> {
     }
 }
 
+struct MemoryWriter(io::Cursor<Vec<u8>>);
+
+impl Write for MemoryWriter {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        self.0.write(bytes)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.0.flush()
+    }
+}
+
+impl Seek for MemoryWriter {
+    fn seek(&mut self, position: SeekFrom) -> io::Result<u64> {
+        self.0.seek(position)
+    }
+}
+
+impl DownloadWriter for MemoryWriter {
+    fn truncate(&mut self, len: u64) -> io::Result<()> {
+        let len = usize::try_from(len).map_err(|_| io::Error::other(ATTACHMENT_LIMIT_ERROR))?;
+        self.0.get_mut().truncate(len);
+        Ok(())
+    }
+}
+
 impl<W: DownloadWriter> DownloadWriter for LimitedWriter<W> {
     fn truncate(&mut self, len: u64) -> io::Result<()> {
         if len > self.limit {
@@ -803,6 +829,50 @@ async fn fetch_attachment(
         None,
     )
     .await
+}
+
+async fn fetch_private_attachment_cancellable(
+    client: &Client,
+    downloadable: &dyn Downloadable,
+    limit: u64,
+    progress: Option<Progress>,
+    cancel: Option<Arc<AtomicBool>>,
+) -> Result<Vec<u8>, String> {
+    if cancel
+        .as_ref()
+        .is_some_and(|flag| flag.load(Ordering::Acquire))
+    {
+        return Err(DOWNLOAD_CANCELLED.to_owned());
+    }
+    let max = limit.min(crate::archive::once::LIMIT);
+    if downloadable.file_length().is_some_and(|size| size > max) {
+        return Err(ATTACHMENT_LIMIT_ERROR.to_owned());
+    }
+    let result = client
+        .download_to_writer(
+            downloadable,
+            LimitedWriter::new(
+                MemoryWriter(io::Cursor::new(Vec::new())),
+                max,
+                progress.zip(downloadable.file_length()),
+            )
+            .with_cancel(cancel),
+            Default::default(),
+        )
+        .await;
+    match result {
+        Ok(writer) => Ok(writer.inner.0.into_inner()),
+        Err(error) => {
+            let error = error.to_string();
+            if error.contains(DOWNLOAD_CANCELLED) {
+                Err(DOWNLOAD_CANCELLED.to_owned())
+            } else if error.contains(ATTACHMENT_LIMIT_ERROR) {
+                Err(ATTACHMENT_LIMIT_ERROR.to_owned())
+            } else {
+                Err(error)
+            }
+        }
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -14810,13 +14880,51 @@ impl Worker {
             let path = named.unwrap_or_else(|| unnamed(&dir));
             let result = with_attachment_deadline(deadline, async {
                 if private {
-                    use crate::archive::once;
-                    let max = limit.min(once::LIMIT);
-                    let limits = whatsapp_rust::download::DownloadLimits::new(max + 64, max);
-                    let bytes = client
-                        .download(&*downloadable, limits)
-                        .await
-                        .map_err(|e| e.to_string())?;
+                    let bytes = match fetch_private_attachment_cancellable(
+                        &client,
+                        &*downloadable,
+                        limit,
+                        progress.clone(),
+                        Some(Arc::clone(&cancel)),
+                    )
+                    .await
+                    {
+                        Ok(bytes) => bytes,
+                        Err(error) => {
+                            if error == DOWNLOAD_CANCELLED || cancel.load(Ordering::Acquire) {
+                                return Err(DOWNLOAD_CANCELLED.to_owned());
+                            }
+                            let Some(jid) = jid.as_ref().filter(|_| reupload) else {
+                                return Err(error);
+                            };
+                            let direct_path = request_reupload(
+                                &client,
+                                jid,
+                                &id,
+                                participant.as_ref(),
+                                is_from_me,
+                                &media_key,
+                                error.clone(),
+                            )
+                            .await?;
+                            if cancel.load(Ordering::Acquire) {
+                                return Err(DOWNLOAD_CANCELLED.to_owned());
+                            }
+                            match refreshed(direct_path) {
+                                Some(again) => {
+                                    fetch_private_attachment_cancellable(
+                                        &client,
+                                        &*again,
+                                        limit,
+                                        progress,
+                                        Some(Arc::clone(&cancel)),
+                                    )
+                                    .await?
+                                }
+                                None => return Err(error),
+                            }
+                        }
+                    };
                     if cancel.load(Ordering::Acquire) {
                         return Err(DOWNLOAD_CANCELLED.to_owned());
                     }
@@ -14825,7 +14933,8 @@ impl Worker {
                         cache_path.file_name().unwrap().to_string_lossy()
                     ));
                     return tokio::task::spawn_blocking(move || {
-                        once::store(&protected, &bytes).map_err(|e| e.to_string())?;
+                        crate::archive::once::store(&protected, &bytes)
+                            .map_err(|e| e.to_string())?;
                         Ok(protected)
                     })
                     .await
@@ -39545,6 +39654,78 @@ mod ghost_mode_tests {
             ev,
             Event::SelectiveCleanupDone(Ok(done)) if done.deleted_messages == 1
         )));
+    }
+
+    #[tokio::test]
+    async fn private_view_once_memory_download_supports_progress_limit_and_cancellation() {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let progress = Progress::new(tx, Waker::default(), |percent, _| Event::DownloadProgress {
+            chat: "peer@s.whatsapp.net".into(),
+            message: "vo-1".into(),
+            percent,
+        });
+        let cancel = Arc::new(AtomicBool::new(false));
+        let mut writer = LimitedWriter::new(
+            MemoryWriter(io::Cursor::new(Vec::new())),
+            10,
+            Some((progress, 10)),
+        )
+        .with_cancel(Some(Arc::clone(&cancel)));
+        writer.write_all(b"hello").unwrap();
+        writer.write_all(b"world").unwrap();
+        assert_eq!(writer.inner.0.get_ref(), b"helloworld");
+        writer.truncate(5).unwrap();
+        assert_eq!(writer.inner.0.get_ref(), b"hello");
+
+        let progress_events: Vec<_> = rx
+            .try_iter()
+            .filter_map(|e| match e {
+                Event::DownloadProgress { percent, .. } => Some(percent),
+                _ => None,
+            })
+            .collect();
+        assert!(progress_events.contains(&100));
+
+        let err = writer.write(b"123456").unwrap_err();
+        assert!(err.to_string().contains(ATTACHMENT_LIMIT_ERROR));
+
+        cancel.store(true, Ordering::Release);
+        let err = writer.write(b"!").unwrap_err();
+        assert!(err.to_string().contains(DOWNLOAD_CANCELLED));
+
+        let directory = tempfile::tempdir().unwrap();
+        let store = whatsapp_rust::store::SqliteStore::open(
+            directory.path().join("session.db").to_str().unwrap(),
+        )
+        .await
+        .unwrap();
+        let bot = Bot::builder().with_backend(store).build().await.unwrap();
+        let client = bot.client();
+
+        let mut img = wa::message::ImageMessage::default();
+        img.file_length = Some(1024);
+        let cancelled_err = fetch_private_attachment_cancellable(
+            &client,
+            &img,
+            1024 * 1024,
+            None,
+            Some(Arc::new(AtomicBool::new(true))),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(cancelled_err, DOWNLOAD_CANCELLED);
+
+        img.file_length = Some(crate::archive::once::LIMIT + 1);
+        let limit_err = fetch_private_attachment_cancellable(
+            &client,
+            &img,
+            u64::MAX,
+            None,
+            Some(Arc::new(AtomicBool::new(false))),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(limit_err, ATTACHMENT_LIMIT_ERROR);
     }
 
     #[tokio::test]
