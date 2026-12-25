@@ -1143,8 +1143,23 @@ pub struct App {
     pub extra_mentions: Vec<String>,
     /// Bounded thumbnail generator channel for staged `Pending::File` pictures
     /// so batch-attaching up to 90 photos never decodes full bitmaps on the UI thread.
-    file_preview_req: Option<std::sync::mpsc::Sender<(AttachmentId, PathBuf)>>,
-    file_preview_res: Option<std::sync::mpsc::Receiver<(AttachmentId, egui::ColorImage)>>,
+    file_preview_req: Option<std::sync::mpsc::Sender<FilePreviewRequest>>,
+    file_preview_res: Option<std::sync::mpsc::Receiver<FilePreviewResult>>,
+    file_preview_seq: u64,
+    file_preview_pending: HashMap<AttachmentId, u64>,
+}
+
+struct FilePreviewRequest {
+    target: AttachmentId,
+    generation: u64,
+    path: PathBuf,
+}
+
+struct FilePreviewResult {
+    target: AttachmentId,
+    generation: u64,
+    path: PathBuf,
+    image: Option<egui::ColorImage>,
 }
 
 /// A message that flashes after a jump to it, as WhatsApp does.
@@ -1290,18 +1305,31 @@ impl App {
     }
 
     fn queue_file_preview(&mut self, target: AttachmentId, path: PathBuf) {
+        self.file_preview_seq = self.file_preview_seq.wrapping_add(1);
+        let generation = self.file_preview_seq;
+        self.file_preview_pending.insert(target, generation);
         if self.file_preview_req.is_none() {
-            let (req_tx, req_rx) = std::sync::mpsc::channel::<(AttachmentId, PathBuf)>();
-            let (res_tx, res_rx) = std::sync::mpsc::channel::<(AttachmentId, egui::ColorImage)>();
+            let (req_tx, req_rx) = std::sync::mpsc::channel::<FilePreviewRequest>();
+            let (res_tx, res_rx) = std::sync::mpsc::channel::<FilePreviewResult>();
             let waker = self.waker.clone();
             let _ = std::thread::Builder::new()
                 .name("staged-file-preview".into())
                 .spawn(move || {
-                    while let Ok((id, file_path)) = req_rx.recv() {
-                        if let Some(image) = decode_bounded_file_preview(&file_path) {
-                            if res_tx.send((id, image)).is_err() {
-                                break;
-                            }
+                    while let Ok(request) = req_rx.recv() {
+                        let image = decode_bounded_file_preview(&request.path);
+                        let wake = image.is_some();
+                        if res_tx
+                            .send(FilePreviewResult {
+                                target: request.target,
+                                generation: request.generation,
+                                path: request.path,
+                                image,
+                            })
+                            .is_err()
+                        {
+                            break;
+                        }
+                        if wake {
                             waker.wake();
                         }
                     }
@@ -1310,7 +1338,11 @@ impl App {
             self.file_preview_res = Some(res_rx);
         }
         if let Some(tx) = &self.file_preview_req {
-            let _ = tx.send((target, path));
+            let _ = tx.send(FilePreviewRequest {
+                target,
+                generation,
+                path,
+            });
         }
     }
 
@@ -2135,6 +2167,8 @@ impl App {
             extra_mentions: Vec::new(),
             file_preview_req: None,
             file_preview_res: None,
+            file_preview_seq: 0,
+            file_preview_pending: HashMap::new(),
         };
         app.gb.load_statuses(&app.dirs.state.join("statuses.json"));
         crate::emoji::set_style(
@@ -6291,8 +6325,14 @@ impl App {
                     // it was, it would send the name that was pixelated.
                     Ok(path) => match self.staged_anywhere(target) {
                         Some(staged) => {
-                            staged.item = Pending::File(path);
+                            let queue_preview = Pending::is_picture_file(&path);
+                            staged.item = Pending::File(path.clone());
                             staged.preview = None;
+                            if queue_preview {
+                                self.queue_file_preview(target, path);
+                            } else {
+                                self.file_preview_pending.remove(&target);
+                            }
                             if let Some(origin) = &kept {
                                 self.picture_origins.insert(target, origin.clone());
                             }
@@ -17390,25 +17430,27 @@ impl App {
         if self.gb.browser.poll(ctx) {
             ctx.request_repaint();
         }
-        if let Some(rx) = &self.file_preview_res {
+        let ready: Vec<_> = self
+            .file_preview_res
+            .as_ref()
+            .map(|rx| std::iter::from_fn(|| rx.try_recv().ok()).collect())
+            .unwrap_or_default();
+        if !ready.is_empty() {
             let mut updated = false;
-            while let Ok((target, image)) = rx.try_recv() {
-                let preview = std::sync::Arc::new(image);
-                if let Some(staged) = self.pending.iter_mut().find(|staged| staged.id == target)
-                    && matches!(staged.item, Pending::File(_))
-                    && staged.preview.is_none()
+            for result in ready {
+                if self.file_preview_pending.get(&result.target).copied() != Some(result.generation)
                 {
-                    staged.preview = Some(preview);
-                    updated = true;
-                } else if let Some(staged) = self.accounts[self.active]
-                    .attachment_drafts
-                    .values_mut()
-                    .flat_map(|draft| &mut draft.pending)
-                    .find(|staged| staged.id == target)
-                    && matches!(staged.item, Pending::File(_))
-                    && staged.preview.is_none()
-                {
-                    staged.preview = Some(preview);
+                    continue;
+                }
+                self.file_preview_pending.remove(&result.target);
+                let Some(image) = result.image else {
+                    continue;
+                };
+                let Some(staged) = self.staged_anywhere(result.target) else {
+                    continue;
+                };
+                if matches!(&staged.item, Pending::File(current) if current == &result.path) {
+                    staged.preview = Some(std::sync::Arc::new(image));
                     updated = true;
                 }
             }
@@ -30314,6 +30356,133 @@ mod tests {
         );
         assert!(app.picture_origins.contains_key(&target));
         assert!(app.picture_edit.is_none(), "and opens nothing");
+    }
+
+    #[test]
+    fn picture_edited_queues_preview_for_active_and_parked_drafts() {
+        let root = tempfile::tempdir().unwrap();
+        let dirs = AppDirs::under(root.path());
+        let (mut app, _) = App::headless(dirs.clone(), Settings::default());
+        let ctx = egui::Context::default();
+
+        let write_png = |name: &str, width: u32, height: u32, pixel: [u8; 4]| -> PathBuf {
+            let path = root.path().join(name);
+            let img = image::RgbaImage::from_pixel(width, height, image::Rgba(pixel));
+            img.save(&path).unwrap();
+            path
+        };
+
+        let active_edited = write_png("active-edited.png", 20, 12, [10, 200, 30, 255]);
+        let active_target = app.stage(Pending::File(root.path().join("original-active.png")));
+        app.pending[0].preview = Some(std::sync::Arc::new(egui::ColorImage::filled(
+            [8, 8],
+            egui::Color32::RED,
+        )));
+
+        app.apply_backend_event(
+            Event::PictureEdited {
+                target: active_target,
+                result: Ok(active_edited.clone()),
+            },
+            true,
+        );
+        assert!(app.pending[0].preview.is_none());
+
+        let started = Instant::now();
+        while app.pending[0].preview.is_none() && started.elapsed() < Duration::from_secs(2) {
+            app.tick_gb(&ctx);
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let preview = app.pending[0]
+            .preview
+            .as_ref()
+            .expect("active edited picture should receive a decoded preview");
+        assert_eq!(preview.resolution(), [20, 12]);
+        assert_eq!(preview.pixels()[0], egui::Color32::from_rgb(10, 200, 30));
+
+        let parked_edited = write_png("parked-edited.png", 14, 10, [40, 80, 240, 255]);
+        app.pending.clear();
+        let parked_target = app.stage(Pending::File(root.path().join("original-parked.png")));
+        app.pending[0].preview = Some(std::sync::Arc::new(egui::ColorImage::filled(
+            [6, 6],
+            egui::Color32::RED,
+        )));
+        app.save_attachment_draft("parked@s.whatsapp.net");
+        assert!(app.pending.is_empty());
+
+        app.apply_backend_event(
+            Event::PictureEdited {
+                target: parked_target,
+                result: Ok(parked_edited.clone()),
+            },
+            true,
+        );
+        assert!(
+            app.attachment_drafts["parked@s.whatsapp.net"].pending[0]
+                .preview
+                .is_none()
+        );
+
+        let started = Instant::now();
+        while app.attachment_drafts["parked@s.whatsapp.net"].pending[0]
+            .preview
+            .is_none()
+            && started.elapsed() < Duration::from_secs(2)
+        {
+            app.tick_gb(&ctx);
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let parked_preview = app.attachment_drafts["parked@s.whatsapp.net"].pending[0]
+            .preview
+            .as_ref()
+            .expect("parked draft edited picture should receive a decoded preview");
+        assert_eq!(parked_preview.resolution(), [14, 10]);
+        assert_eq!(
+            parked_preview.pixels()[0],
+            egui::Color32::from_rgb(40, 80, 240)
+        );
+
+        let second_id = AccountId::parse("2").unwrap();
+        let (second, _) = Account::detached(
+            &dirs,
+            second_id.clone(),
+            crate::settings::AccountSettings::default(),
+        )
+        .unwrap();
+        app.accounts.push(second);
+        let other_account_edited =
+            write_png("other-account-edited.png", 18, 9, [220, 180, 20, 255]);
+        let other_target = app.stage(Pending::File(root.path().join("original-other.png")));
+        app.save_attachment_draft("other-acct@s.whatsapp.net");
+        app.switch_account(&second_id);
+
+        app.apply_backend_event(
+            Event::PictureEdited {
+                target: other_target,
+                result: Ok(other_account_edited),
+            },
+            true,
+        );
+
+        let started = Instant::now();
+        while app.accounts[0].attachment_drafts["other-acct@s.whatsapp.net"].pending[0]
+            .preview
+            .is_none()
+            && started.elapsed() < Duration::from_secs(2)
+        {
+            app.tick_gb(&ctx);
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let other_preview = app.accounts[0].attachment_drafts["other-acct@s.whatsapp.net"].pending
+            [0]
+        .preview
+        .as_ref()
+        .expect("parked draft in another account should receive a decoded preview");
+        assert_eq!(other_preview.resolution(), [18, 9]);
+        assert_eq!(
+            other_preview.pixels()[0],
+            egui::Color32::from_rgb(220, 180, 20)
+        );
     }
 
     #[test]
