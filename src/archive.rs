@@ -282,9 +282,8 @@ const CHAT_COLUMNS: &str =
                     c.is_default_sub_group";
 
 const UNREAD_MENTION_INDEXES: &str = "
+DROP INDEX IF EXISTS messages_mentioning;
 CREATE INDEX IF NOT EXISTS messages_incoming ON messages (chat, from_me, timestamp, id);
-CREATE INDEX IF NOT EXISTS messages_mentioning ON messages (chat, timestamp)
-    WHERE mentions <> '[]' AND from_me = 0;
 CREATE INDEX IF NOT EXISTS messages_mentioning_or_quoted ON messages (chat, timestamp)
     WHERE (mentions <> '[]' OR quoted IS NOT NULL) AND from_me = 0;
 ";
@@ -301,6 +300,7 @@ const UNREAD_MENTIONING: &str = "SELECT id, mentions, quoted, timestamp,
      FROM messages INDEXED BY messages_mentioning_or_quoted
      WHERE chat = ?1 AND from_me = 0 AND (mentions <> '[]' OR quoted IS NOT NULL)
        AND id NOT LIKE 'zapfast-timer-%' AND timestamp >= ?2
+       AND NOT (json_valid(content) AND json_extract(content, '$.kind') IN ('system', 'call', 'revoked'))
      ORDER BY timestamp, 5, rowid";
 
 /// Adds columns introduced after the initial schema when missing.
@@ -3455,7 +3455,7 @@ impl Archive {
     pub fn forget_revoked(&self, chat: &str, id: &str) -> Result<bool> {
         let batch = Batch::begin(&self.connection)?;
         let changed = batch.execute(
-            "UPDATE messages SET raw = NULL, thumbnail = NULL
+            "UPDATE messages SET raw = NULL, thumbnail = NULL, mentions = '[]', quoted = NULL
              WHERE chat = ?1 AND id = ?2 AND json_valid(content)
                AND json_extract(content, '$.kind') = 'revoked'",
             params![chat, id],
@@ -8943,6 +8943,90 @@ mod media_path_tests {
         assert_eq!(status_of("p-uploading"), Delivery::Pending);
         assert_eq!(status_of("p-new"), Delivery::Pending);
         assert_eq!(status_of("s-old"), Delivery::Sent);
+    }
+
+    #[test]
+    fn revoked_unread_mentions_and_replies_are_ignored_and_dead_index_dropped() {
+        let archive = Archive::in_memory().expect("opens");
+        let has_dead_index: bool = archive
+            .connection
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'index' AND name = 'messages_mentioning')",
+                [],
+                |row| row.get(0),
+            )
+            .expect("sqlite_master");
+        assert!(!has_dead_index);
+
+        let group = "12036300000@g.us";
+        let me = "5511999999999@s.whatsapp.net";
+        archive.ensure_chat(group, "Grupo").expect("group");
+
+        let mut mention_msg = super::tests::message(group, "m-mention", 1000, false);
+        mention_msg.mentions = vec![crate::model::MentionRef {
+            user: "5511999999999".into(),
+            id: me.into(),
+        }];
+        archive.insert_message(&mention_msg, None).expect("mention");
+
+        let mut reply_msg = super::tests::message(group, "m-reply", 2000, false);
+        reply_msg.quoted = Some(crate::model::Quoted {
+            chat: None,
+            id: "orig".into(),
+            sender: me.into(),
+            sender_name: None,
+            summary: "hi".into(),
+            labelled: None,
+            mentions: Vec::new(),
+        });
+        archive.insert_message(&reply_msg, None).expect("reply");
+
+        let mut legacy_revoked = super::tests::message(group, "m-legacy-revoked", 3000, false);
+        legacy_revoked.content = Content::Revoked;
+        legacy_revoked.mentions = vec![crate::model::MentionRef {
+            user: "5511999999999".into(),
+            id: me.into(),
+        }];
+        archive
+            .insert_message(&legacy_revoked, None)
+            .expect("legacy");
+
+        archive
+            .set_content(group, "m-mention", &Content::Revoked, false)
+            .expect("revoke mention");
+        archive
+            .set_content(group, "m-reply", &Content::Revoked, false)
+            .expect("revoke reply");
+
+        let revoked_mention = archive.message(group, "m-mention").unwrap().unwrap();
+        assert!(revoked_mention.mentions.is_empty());
+        assert!(revoked_mention.quoted.is_none());
+        let revoked_reply = archive.message(group, "m-reply").unwrap().unwrap();
+        assert!(revoked_reply.mentions.is_empty());
+        assert!(revoked_reply.quoted.is_none());
+
+        assert_eq!(archive.unread_mention(group, 3, &[me]).unwrap(), None);
+
+        archive
+            .connection
+            .execute_batch(
+                "CREATE INDEX messages_mentioning ON messages (chat, timestamp)
+                 WHERE mentions <> '[]' AND from_me = 0;",
+            )
+            .expect("create legacy index");
+        archive
+            .connection
+            .execute_batch(UNREAD_MENTION_INDEXES)
+            .expect("reapply indexes");
+        let still_exists: bool = archive
+            .connection
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'index' AND name = 'messages_mentioning')",
+                [],
+                |row| row.get(0),
+            )
+            .expect("sqlite_master");
+        assert!(!still_exists);
     }
 
     #[test]
