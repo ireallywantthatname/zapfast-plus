@@ -283,11 +283,6 @@ fn parse_scaled(uri: &str) -> Option<([u32; 2], &str)> {
     Some(([width.parse().ok()?, height.parse().ok()?], file))
 }
 
-/// Installs egui_extras' loaders, the bounded loader on top of them, and a
-/// loader on top of both that keeps what they decode inside the largest
-/// texture the backend takes.
-///
-/// Call this in place of [`egui_extras::install_image_loaders`].
 type BytesAnswer = Poll<Result<Arc<[u8]>, String>>;
 
 #[derive(Clone)]
@@ -297,11 +292,79 @@ struct BytesSlot {
 }
 
 type ProtectedReader = Arc<dyn Fn(&std::path::Path) -> std::io::Result<Vec<u8>> + Send + Sync>;
+type ProtectedJob = Box<dyn FnOnce() + Send>;
+type ProtectedDispatch = Arc<dyn Fn(ProtectedJob) -> Result<(), String> + Send + Sync>;
+
+const PROTECTED_READERS: usize = 2;
+
+struct ProtectedReaders {
+    queue: Mutex<std::sync::mpsc::Sender<ProtectedJob>>,
+}
+
+impl ProtectedReaders {
+    fn try_start(workers: usize) -> Result<Self, String> {
+        let (send, receive) = std::sync::mpsc::channel::<ProtectedJob>();
+        let receive = Arc::new(Mutex::new(receive));
+        let mut spawned = 0;
+        let mut last_err = None;
+        for index in 0..workers.max(1) {
+            let receive = Arc::clone(&receive);
+            match std::thread::Builder::new()
+                .name(format!("zapfast::once-read-{index}"))
+                .spawn(move || {
+                    loop {
+                        let job = receive
+                            .lock()
+                            .unwrap_or_else(|poison| poison.into_inner())
+                            .recv();
+                        let Ok(job) = job else { return };
+                        job();
+                    }
+                }) {
+                Ok(_) => spawned += 1,
+                Err(err) => last_err = Some(err),
+            }
+        }
+        if spawned == 0 {
+            let err = last_err
+                .map(|err| err.to_string())
+                .unwrap_or_else(|| "no protected file reader worker available".to_owned());
+            return Err(format!("failed to spawn protected file reader: {err}"));
+        }
+        Ok(Self {
+            queue: Mutex::new(send),
+        })
+    }
+
+    fn push(&self, job: ProtectedJob) -> Result<(), String> {
+        self.queue
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .send(job)
+            .map_err(|_| "protected file reader pool closed".to_owned())
+    }
+}
+
+fn read_protected_later(job: ProtectedJob) -> Result<(), String> {
+    static POOL: Mutex<Option<Arc<ProtectedReaders>>> = Mutex::new(None);
+    let pool = {
+        let mut guard = POOL.lock().unwrap_or_else(|poison| poison.into_inner());
+        if let Some(pool) = guard.as_ref() {
+            Arc::clone(pool)
+        } else {
+            let pool = Arc::new(ProtectedReaders::try_start(PROTECTED_READERS)?);
+            *guard = Some(Arc::clone(&pool));
+            pool
+        }
+    };
+    pool.push(job)
+}
 
 struct ProtectedFileBytesLoader {
     cache: Arc<Mutex<HashMap<String, BytesSlot>>>,
     next_request: AtomicU64,
     reader: ProtectedReader,
+    dispatch: ProtectedDispatch,
 }
 
 impl ProtectedFileBytesLoader {
@@ -312,10 +375,15 @@ impl ProtectedFileBytesLoader {
     }
 
     fn with_reader(reader: ProtectedReader) -> Self {
+        Self::with_reader_and_dispatch(reader, Arc::new(read_protected_later))
+    }
+
+    fn with_reader_and_dispatch(reader: ProtectedReader, dispatch: ProtectedDispatch) -> Self {
         Self {
             cache: Arc::new(Mutex::new(HashMap::new())),
             next_request: AtomicU64::new(0),
             reader,
+            dispatch,
         }
     }
 
@@ -382,27 +450,34 @@ impl BytesLoader for ProtectedFileBytesLoader {
         let cache = Arc::clone(&self.cache);
         let reader = Arc::clone(&self.reader);
         let uri_owned = uri.to_owned();
-        std::thread::Builder::new()
-            .name("zapfast::once-read".into())
-            .spawn(move || {
-                let result = reader(&path)
-                    .map(Arc::<[u8]>::from)
-                    .map_err(|err| err.to_string());
-                let repaint = {
-                    let mut cache = cache.lock().unwrap_or_else(|poison| poison.into_inner());
-                    match cache.entry(uri_owned) {
-                        Entry::Occupied(mut entry) if entry.get().request == request => {
-                            entry.get_mut().answer = Poll::Ready(result);
-                            true
-                        }
-                        _ => false,
+        let job: ProtectedJob = Box::new(move || {
+            let result = reader(&path)
+                .map(Arc::<[u8]>::from)
+                .map_err(|err| err.to_string());
+            let repaint = {
+                let mut cache = cache.lock().unwrap_or_else(|poison| poison.into_inner());
+                match cache.entry(uri_owned) {
+                    Entry::Occupied(mut entry) if entry.get().request == request => {
+                        entry.get_mut().answer = Poll::Ready(result);
+                        true
                     }
-                };
-                if repaint {
-                    ctx.request_repaint();
+                    _ => false,
                 }
-            })
-            .expect("failed to spawn protected file reader");
+            };
+            if repaint {
+                ctx.request_repaint();
+            }
+        });
+
+        if let Err(err) = (self.dispatch)(job) {
+            let mut cache = self.locked();
+            if let Entry::Occupied(entry) = cache.entry(uri.to_owned())
+                && entry.get().request == request
+            {
+                entry.remove();
+            }
+            return Err(LoadError::Loading(err));
+        }
 
         Ok(BytesPoll::Pending { size: None })
     }
@@ -431,6 +506,11 @@ impl BytesLoader for ProtectedFileBytesLoader {
     }
 }
 
+/// Installs egui_extras' loaders, the bounded loader on top of them, and a
+/// loader on top of both that keeps what they decode inside the largest
+/// texture the backend takes.
+///
+/// Call this in place of [`egui_extras::install_image_loaders`].
 pub fn install(ctx: &egui::Context) {
     install_with_protected_loader(ctx, ProtectedFileBytesLoader::new);
 }
@@ -1776,5 +1856,111 @@ mod tests {
         }
         std::thread::sleep(Duration::from_millis(20));
         assert_eq!(loader.byte_size(), 0);
+    }
+
+    #[test]
+    fn protected_file_loader_reuses_bounded_workers() {
+        let dir = tempfile::tempdir().unwrap();
+        let pool = Arc::new(ProtectedReaders::try_start(2).unwrap());
+        let threads = Arc::new(Mutex::new(std::collections::HashSet::new()));
+        let active = Arc::new(AtomicUsize::new(0));
+        let peak = Arc::new(AtomicUsize::new(0));
+        let threads_bg = Arc::clone(&threads);
+        let active_bg = Arc::clone(&active);
+        let peak_bg = Arc::clone(&peak);
+        let pool_bg = Arc::clone(&pool);
+        let loader = ProtectedFileBytesLoader::with_reader_and_dispatch(
+            Arc::new(move |_| {
+                let current = active_bg.fetch_add(1, Ordering::AcqRel) + 1;
+                peak_bg.fetch_max(current, Ordering::AcqRel);
+                threads_bg
+                    .lock()
+                    .unwrap()
+                    .insert(std::thread::current().id());
+                std::thread::sleep(Duration::from_millis(10));
+                active_bg.fetch_sub(1, Ordering::AcqRel);
+                Ok(vec![7, 8, 9])
+            }),
+            Arc::new(move |job| pool_bg.push(job)),
+        );
+        let ctx = egui::Context::default();
+        let uris: Vec<String> = (0..8)
+            .map(|i| crate::util::image_uri(&dir.path().join(format!(".zf-once-item-{i}.png"))))
+            .collect();
+
+        for uri in &uris {
+            assert!(matches!(
+                loader.load(&ctx, uri),
+                Ok(BytesPoll::Pending { .. })
+            ));
+        }
+
+        let deadline = Instant::now() + Duration::from_secs(10);
+        for uri in &uris {
+            loop {
+                match loader.load(&ctx, uri) {
+                    Ok(BytesPoll::Ready { bytes, .. }) => {
+                        assert_eq!(&*bytes, &[7, 8, 9]);
+                        break;
+                    }
+                    Ok(BytesPoll::Pending { .. }) if Instant::now() < deadline => {
+                        std::thread::sleep(Duration::from_millis(2));
+                    }
+                    Err(err) => panic!("unexpected protected read error for {uri}: {err}"),
+                    Ok(BytesPoll::Pending { .. }) => panic!("timed out waiting for {uri}"),
+                }
+            }
+        }
+
+        assert!(threads.lock().unwrap().len() <= 2);
+        assert!(peak.load(Ordering::Acquire) <= 2);
+    }
+
+    #[test]
+    fn protected_file_loader_returns_error_and_clears_slot_when_dispatch_fails() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(".zf-once-dispatch-fail.png");
+        let uri = crate::util::image_uri(&path);
+        let should_fail = Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let should_fail_bg = Arc::clone(&should_fail);
+        let pool = Arc::new(ProtectedReaders::try_start(1).unwrap());
+        let pool_bg = Arc::clone(&pool);
+        let loader = ProtectedFileBytesLoader::with_reader_and_dispatch(
+            Arc::new(|_| Ok(vec![42, 43])),
+            Arc::new(move |job| {
+                if should_fail_bg.load(Ordering::Acquire) {
+                    Err("spawn limit reached".to_owned())
+                } else {
+                    pool_bg.push(job)
+                }
+            }),
+        );
+        let ctx = egui::Context::default();
+
+        match loader.load(&ctx, &uri) {
+            Err(LoadError::Loading(msg)) => assert!(msg.contains("spawn limit reached")),
+            Err(err) => panic!("expected LoadError::Loading, got {err}"),
+            Ok(_) => panic!("expected LoadError::Loading, got Ok"),
+        }
+        assert!(!loader.has_pending());
+        assert_eq!(loader.byte_size(), 0);
+
+        should_fail.store(false, Ordering::Release);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            match loader.load(&ctx, &uri) {
+                Ok(BytesPoll::Ready { bytes, .. }) => {
+                    assert_eq!(&*bytes, &[42, 43]);
+                    break;
+                }
+                Ok(BytesPoll::Pending { .. }) if Instant::now() < deadline => {
+                    std::thread::sleep(Duration::from_millis(2));
+                }
+                Err(err) => panic!("retry after dispatch failure should succeed, got {err}"),
+                Ok(BytesPoll::Pending { .. }) => {
+                    panic!("timed out waiting for retry after dispatch failure")
+                }
+            }
+        }
     }
 }
