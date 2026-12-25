@@ -1015,6 +1015,64 @@ fn all_unread_list(app: &mut App, ui: &mut egui::Ui) {
     app.actions.extend(clicked);
 }
 
+struct AllUnreadDisplay<'a> {
+    title: &'a str,
+    account_name: &'a str,
+    preview: &'a str,
+    picture: Option<&'a std::path::Path>,
+    account_picture: Option<&'a std::path::Path>,
+    blur_avatar: bool,
+    blur_name: bool,
+    blur_preview: bool,
+    hover_account_name: Option<&'a str>,
+}
+
+fn all_unread_display<'a>(
+    gb: &crate::gb::GbSettings,
+    row: &'a crate::app::UnreadRow,
+    hovered: bool,
+) -> AllUnreadDisplay<'a> {
+    let blur_row = gb.privacy_blur_mode && !hovered;
+    let blur_avatar = blur_row && gb.privacy_blur_avatars;
+    let blur_name = blur_row && gb.privacy_blur_names;
+    let blur_preview = blur_row && gb.privacy_blur_previews;
+    AllUnreadDisplay {
+        title: if blur_name {
+            "••••••••"
+        } else {
+            &row.title
+        },
+        account_name: if blur_name {
+            "••••••••"
+        } else {
+            &row.account_name
+        },
+        preview: if blur_preview {
+            "••••••••••••"
+        } else {
+            &row.preview
+        },
+        picture: if blur_avatar {
+            None
+        } else {
+            row.picture.as_deref()
+        },
+        account_picture: if blur_avatar {
+            None
+        } else {
+            row.account_picture.as_deref()
+        },
+        blur_avatar,
+        blur_name,
+        blur_preview,
+        hover_account_name: if gb.privacy_blur_mode && gb.privacy_blur_names {
+            None
+        } else {
+            Some(row.account_name.as_str())
+        },
+    }
+}
+
 /// One chat among every account's unread ones, laid out as a chat row is,
 /// with its account's picture on the corner of its avatar.
 fn all_unread_row(app: &App, ui: &mut egui::Ui, row: &crate::app::UnreadRow) -> egui::Response {
@@ -1025,7 +1083,8 @@ fn all_unread_row(app: &App, ui: &mut egui::Ui, row: &crate::app::UnreadRow) -> 
         Sense::click(),
     );
     theme::reveal_focus(&response);
-    let spoken = format!("{}, {}", row.title, row.account_name);
+    let display = all_unread_display(&app.settings.gb, row, response.hovered());
+    let spoken = format!("{}, {}", display.title, display.account_name);
     response.widget_info(|| {
         egui::WidgetInfo::selected(
             egui::Role::Button,
@@ -1048,9 +1107,9 @@ fn all_unread_row(app: &App, ui: &mut egui::Ui, row: &crate::app::UnreadRow) -> 
             &RowHead {
                 selected: row.open,
                 hovered: response.hovered(),
-                title: &row.title,
+                title: display.title,
                 id: &row.chat,
-                picture: row.picture.as_deref(),
+                picture: display.picture,
                 disappearing: false,
                 last_activity: row.last_activity,
                 unread: row.unread > 0 || row.marked_unread,
@@ -1062,57 +1121,78 @@ fn all_unread_row(app: &App, ui: &mut egui::Ui, row: &crate::app::UnreadRow) -> 
                 pinned: false,
             },
         );
-        // The account it came to, ringed in the row's own colour, where
-        // the chat list puts the disappearing-messages badge.
         let avatar_rect = row_avatar(rect);
-        let badge = Rect::from_center_size(
-            pos2(avatar_rect.right() - 4.0, avatar_rect.bottom() - 4.0),
-            Vec2::splat(ACCOUNT_BADGE),
-        );
-        let ring = if row.open {
-            palette.surface_active
-        } else if response.hovered() {
-            palette.surface_hover
+        if display.blur_avatar {
+            ui.painter()
+                .circle_filled(avatar_rect.center(), 24.0, palette.surface_active);
+            theme::paint_icon(
+                ui,
+                Icon::EyeOff,
+                Rect::from_center_size(avatar_rect.center(), Vec2::splat(18.0)),
+                18.0,
+                palette.dim,
+            );
         } else {
-            palette.panel
+            let badge = Rect::from_center_size(
+                pos2(avatar_rect.right() - 4.0, avatar_rect.bottom() - 4.0),
+                Vec2::splat(ACCOUNT_BADGE),
+            );
+            let ring = if row.open {
+                palette.surface_active
+            } else if response.hovered() {
+                palette.surface_hover
+            } else {
+                palette.panel
+            };
+            ui.painter()
+                .circle_filled(badge.center(), ACCOUNT_BADGE / 2.0 + 2.0, ring);
+            widgets::paint_avatar(
+                ui,
+                &palette,
+                badge,
+                display.account_name,
+                &row.account_me,
+                display.account_picture,
+            );
+        }
+        let account_color = if display.blur_name {
+            palette.dim
+        } else {
+            palette.accent
         };
-        ui.painter()
-            .circle_filled(badge.center(), ACCOUNT_BADGE / 2.0 + 2.0, ring);
-        widgets::paint_avatar(
-            ui,
-            &palette,
-            badge,
-            &row.account_name,
-            &row.account_me,
-            row.account_picture.as_deref(),
-        );
-        // The account first, so it reads without the picture or a hover.
-        // Only the name is cut short, never the dot after it.
         let account = widgets::line(
             ui,
-            &row.account_name,
+            display.account_name,
             theme::medium(13.0),
-            palette.accent,
+            account_color,
             ((badge_right - left) * 0.4).max(0.0),
             1,
         );
-        account.paint(ui, pos2(left, line_y), palette.accent);
+        account.paint(ui, pos2(left, line_y), account_color);
         let dot = widgets::line(ui, " · ", theme::regular(13.0), palette.dim, 40.0, 1);
         dot.paint(ui, pos2(left + account.size().x, line_y), palette.dim);
         let account_width = account.size().x + dot.size().x;
+        let shown_preview_color = if display.blur_preview {
+            palette.dim
+        } else {
+            preview_color
+        };
         let preview = widgets::line(
             ui,
-            &row.preview,
+            display.preview,
             theme::regular(13.0),
-            preview_color,
+            shown_preview_color,
             (badge_right - left - account_width).max(0.0),
             1,
         );
-        preview.paint(ui, pos2(left + account_width, line_y), preview_color);
+        preview.paint(ui, pos2(left + account_width, line_y), shown_preview_color);
     }
-    response
-        .on_hover_cursor(egui::CursorIcon::PointingHand)
-        .on_hover_text(&row.account_name)
+    let response = response.on_hover_cursor(egui::CursorIcon::PointingHand);
+    if let Some(account_name) = display.hover_account_name {
+        response.on_hover_text(account_name)
+    } else {
+        response
+    }
 }
 
 /// The account's picture on the corner of a row's avatar.
@@ -3980,6 +4060,203 @@ mod tests {
         let center = compact_badge_center(avatar);
         assert!(center.x + width / 2.0 <= rail.right(), "{width} too wide");
         assert!(center.y - 10.0 >= rail.top(), "the badge fits its cell");
+    }
+
+    #[test]
+    fn all_unread_display_respects_privacy_blur_toggles() {
+        let row = crate::app::UnreadRow {
+            account: crate::model::AccountId::first(),
+            account_me: "491700000000@s.whatsapp.net".into(),
+            account_name: "Work".into(),
+            account_picture: Some(std::path::PathBuf::from("/tmp/account.jpg")),
+            chat: "491700000001@s.whatsapp.net".into(),
+            title: "Alice".into(),
+            picture: Some(std::path::PathBuf::from("/tmp/alice.jpg")),
+            preview: "Secret message".into(),
+            last_activity: 100,
+            unread: 2,
+            marked_unread: false,
+            muted: false,
+            mention: false,
+            open: false,
+        };
+
+        let off = crate::gb::GbSettings::default();
+        let plain = all_unread_display(&off, &row, false);
+        assert_eq!(plain.title, "Alice");
+        assert_eq!(plain.account_name, "Work");
+        assert_eq!(plain.preview, "Secret message");
+        assert_eq!(plain.picture, Some(std::path::Path::new("/tmp/alice.jpg")));
+        assert_eq!(
+            plain.account_picture,
+            Some(std::path::Path::new("/tmp/account.jpg"))
+        );
+        assert!(!plain.blur_avatar && !plain.blur_name && !plain.blur_preview);
+        assert_eq!(plain.hover_account_name, Some("Work"));
+
+        let names_only = crate::gb::GbSettings {
+            privacy_blur_mode: true,
+            privacy_blur_names: true,
+            privacy_blur_avatars: false,
+            privacy_blur_previews: false,
+            ..Default::default()
+        };
+        let masked_names = all_unread_display(&names_only, &row, false);
+        assert_eq!(masked_names.title, "••••••••");
+        assert_eq!(masked_names.account_name, "••••••••");
+        assert_eq!(masked_names.preview, "Secret message");
+        assert!(masked_names.picture.is_some());
+        assert!(masked_names.account_picture.is_some());
+        assert!(masked_names.blur_name && !masked_names.blur_avatar && !masked_names.blur_preview);
+        assert_eq!(masked_names.hover_account_name, None);
+
+        let avatars_only = crate::gb::GbSettings {
+            privacy_blur_mode: true,
+            privacy_blur_names: false,
+            privacy_blur_avatars: true,
+            privacy_blur_previews: false,
+            ..Default::default()
+        };
+        let masked_avatars = all_unread_display(&avatars_only, &row, false);
+        assert_eq!(masked_avatars.title, "Alice");
+        assert_eq!(masked_avatars.account_name, "Work");
+        assert_eq!(masked_avatars.preview, "Secret message");
+        assert!(masked_avatars.picture.is_none());
+        assert!(masked_avatars.account_picture.is_none());
+        assert!(
+            masked_avatars.blur_avatar && !masked_avatars.blur_name && !masked_avatars.blur_preview
+        );
+        assert_eq!(masked_avatars.hover_account_name, Some("Work"));
+
+        let previews_only = crate::gb::GbSettings {
+            privacy_blur_mode: true,
+            privacy_blur_names: false,
+            privacy_blur_avatars: false,
+            privacy_blur_previews: true,
+            ..Default::default()
+        };
+        let masked_previews = all_unread_display(&previews_only, &row, false);
+        assert_eq!(masked_previews.title, "Alice");
+        assert_eq!(masked_previews.account_name, "Work");
+        assert_eq!(masked_previews.preview, "••••••••••••");
+        assert!(masked_previews.picture.is_some());
+        assert!(masked_previews.account_picture.is_some());
+        assert!(
+            masked_previews.blur_preview
+                && !masked_previews.blur_name
+                && !masked_previews.blur_avatar
+        );
+        assert_eq!(masked_previews.hover_account_name, Some("Work"));
+
+        let all_on = crate::gb::GbSettings {
+            privacy_blur_mode: true,
+            privacy_blur_names: true,
+            privacy_blur_avatars: true,
+            privacy_blur_previews: true,
+            ..Default::default()
+        };
+        let hovered = all_unread_display(&all_on, &row, true);
+        assert_eq!(hovered.title, "Alice");
+        assert_eq!(hovered.account_name, "Work");
+        assert_eq!(hovered.preview, "Secret message");
+        assert!(hovered.picture.is_some());
+        assert!(hovered.account_picture.is_some());
+        assert!(!hovered.blur_avatar && !hovered.blur_name && !hovered.blur_preview);
+        assert_eq!(hovered.hover_account_name, None);
+    }
+
+    #[test]
+    fn all_unread_row_masks_text_and_accessibility_in_privacy_mode() {
+        let (_directory, mut app, _ids, ctx) = rail_app(0);
+        app.settings.gb.privacy_blur_mode = true;
+        app.settings.gb.privacy_blur_names = true;
+        app.settings.gb.privacy_blur_avatars = true;
+        app.settings.gb.privacy_blur_previews = true;
+        ctx.enable_accesskit();
+
+        let row = crate::app::UnreadRow {
+            account: crate::model::AccountId::first(),
+            account_me: "491700000000@s.whatsapp.net".into(),
+            account_name: "Work".into(),
+            account_picture: None,
+            chat: "491700000001@s.whatsapp.net".into(),
+            title: "Alice".into(),
+            picture: None,
+            preview: "Secret message".into(),
+            last_activity: 100,
+            unread: 2,
+            marked_unread: false,
+            muted: false,
+            mention: false,
+            open: false,
+        };
+
+        fn collect_texts(shape: &egui::Shape, out: &mut Vec<String>) {
+            match shape {
+                egui::Shape::Vec(shapes) => {
+                    for shape in shapes {
+                        collect_texts(shape, out);
+                    }
+                }
+                egui::Shape::Text(text) => out.push(text.galley.text().to_owned()),
+                _ => {}
+            }
+        }
+
+        let run = |events: Vec<egui::Event>, time: f64| {
+            let mut response = None;
+            let mut output = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(360.0, 200.0))),
+                    events,
+                    time: Some(time),
+                    ..Default::default()
+                },
+                |ui| {
+                    response = Some(all_unread_row(&app, ui, &row));
+                },
+            );
+            output.textures_delta.clear();
+            let mut texts = Vec::new();
+            for clipped in &output.shapes {
+                collect_texts(&clipped.shape, &mut texts);
+            }
+            (
+                response.unwrap(),
+                texts,
+                output.platform_output.accesskit_update,
+            )
+        };
+
+        let (response, texts, tree) = run(vec![], 0.0);
+        assert!(texts.iter().all(|t| !t.contains("Alice")));
+        assert!(texts.iter().all(|t| !t.contains("Work")));
+        assert!(texts.iter().all(|t| !t.contains("Secret message")));
+        assert!(texts.iter().any(|t| t == "••••••••"));
+        assert!(texts.iter().any(|t| t == "••••••••••••"));
+        let tree = tree.expect("accessibility tree");
+        let (_, node) = tree
+            .nodes
+            .iter()
+            .find(|(id, _)| *id == response.id.accesskit_id())
+            .expect("all unread row accessibility node");
+        assert_eq!(node.label(), Some("••••••••, ••••••••"));
+
+        let pointer = response.rect.center();
+        let mut hovered_texts = Vec::new();
+        for step in 1..=3 {
+            let (_, texts, _) = run(vec![egui::Event::PointerMoved(pointer)], step as f64);
+            hovered_texts = texts;
+        }
+        assert!(hovered_texts.iter().any(|t| t == "Alice"));
+        assert!(hovered_texts.iter().any(|t| t == "Secret message"));
+        assert_eq!(
+            hovered_texts
+                .iter()
+                .filter(|t| t.as_str() == "Work")
+                .count(),
+            1
+        );
     }
 
     /// Frame cost of the chat list search over a busy account with more
