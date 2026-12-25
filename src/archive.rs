@@ -637,6 +637,7 @@ const UNARCHIVE_CHATS_AT: &str = "unarchive_chats_at";
 /// `meta` keys for the phone's "Disable link previews" and when it changed.
 const LINK_PREVIEWS_DISABLED: &str = "link_previews_disabled";
 const LINK_PREVIEWS_DISABLED_AT: &str = "link_previews_disabled_at";
+const LEGACY_COMMUNITY_COLUMNS_MIGRATED: &str = "legacy_community_columns_migrated";
 
 impl Archive {
     /// Unlocks the on-disk archive with its OS keyring key, migrating plaintext
@@ -718,11 +719,81 @@ impl Archive {
                 ))?;
             }
         }
+        Self::migrate_legacy_community_columns(&connection)?;
         connection.execute_batch(broadcast_lists::INDEX)?;
         connection.execute_batch(UNREAD_MENTION_INDEXES)?;
         favorites::adopt_local_marks(&connection)?;
         Self::prune_receipts(&connection)?;
         Ok(Self { connection })
+    }
+
+    fn migrate_legacy_community_columns(connection: &Connection) -> Result<()> {
+        let migrated: Option<String> = connection
+            .query_row(
+                "SELECT value FROM meta WHERE key = ?1",
+                params![LEGACY_COMMUNITY_COLUMNS_MIGRATED],
+                |row| row.get(0),
+            )
+            .optional()?;
+        if migrated.as_deref() == Some("1") {
+            return Ok(());
+        }
+        let mut has_is_community = false;
+        let mut has_is_community_announce = false;
+        let mut has_community_parent = false;
+        {
+            let mut stmt = connection.prepare("PRAGMA table_info(chats)")?;
+            let names = stmt.query_map([], |row| row.get::<_, String>(1))?;
+            for name in names {
+                match name?.as_str() {
+                    "is_community" => has_is_community = true,
+                    "is_community_announce" => has_is_community_announce = true,
+                    "community_parent" => has_community_parent = true,
+                    _ => {}
+                }
+            }
+        }
+        if !has_is_community && !has_is_community_announce && !has_community_parent {
+            return Ok(());
+        }
+        let batch = Batch::begin(connection)?;
+        if has_is_community {
+            connection.execute_batch(
+                "UPDATE chats
+                 SET is_parent_group = 1
+                 WHERE COALESCE(is_parent_group, 0) = 0 AND is_community != 0;
+                 UPDATE chats
+                 SET is_community = 0
+                 WHERE is_community != 0;",
+            )?;
+        }
+        if has_is_community_announce {
+            connection.execute_batch(
+                "UPDATE chats
+                 SET is_default_sub_group = 1
+                 WHERE COALESCE(is_default_sub_group, 0) = 0 AND is_community_announce != 0;
+                 UPDATE chats
+                 SET is_community_announce = 0
+                 WHERE is_community_announce != 0;",
+            )?;
+        }
+        if has_community_parent {
+            connection.execute_batch(
+                "UPDATE chats
+                 SET parent_group_jid = community_parent
+                 WHERE (parent_group_jid IS NULL OR parent_group_jid = '')
+                   AND community_parent IS NOT NULL
+                   AND community_parent != '';
+                 UPDATE chats
+                 SET community_parent = NULL
+                 WHERE community_parent IS NOT NULL;",
+            )?;
+        }
+        connection.execute(
+            "INSERT OR REPLACE INTO meta (key, value) VALUES (?1, '1')",
+            params![LEGACY_COMMUNITY_COLUMNS_MIGRATED],
+        )?;
+        batch.commit()
     }
 
     /// Creates a chat or replaces a phone-number title with a better name. A
@@ -8027,6 +8098,136 @@ pub(crate) mod tests {
         archive.put_lid("42", "15550000001").expect("mapped");
         let sender = archive.statuses().expect("read")[0].sender.clone();
         assert_eq!(sender, "15550000001@s.whatsapp.net");
+    }
+
+    #[test]
+    fn legacy_community_columns_migrate_without_clobbering_upstream_values() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("legacy.db");
+        let key = [91; 32];
+        {
+            let connection = Connection::open(&path).unwrap();
+            connection.execute_batch(SCHEMA).unwrap();
+            connection
+                .execute_batch(
+                    "ALTER TABLE chats ADD COLUMN is_community INTEGER NOT NULL DEFAULT 0;
+                     ALTER TABLE chats ADD COLUMN is_community_announce INTEGER NOT NULL DEFAULT 0;
+                     ALTER TABLE chats ADD COLUMN community_parent TEXT;
+                     INSERT INTO chats (id, name, kind, is_community, is_community_announce, community_parent)
+                     VALUES
+                         ('comm-1@g.us', 'Community Parent', 'group', 1, 0, NULL),
+                         ('ann-1@g.us', 'Announcements', 'group', 0, 1, 'comm-1@g.us'),
+                         ('sub-1@g.us', 'Subgroup', 'group', 0, 0, 'comm-1@g.us'),
+                         ('empty-parent@g.us', 'Empty Parent', 'group', 0, 0, ''),
+                         ('plain@g.us', 'Plain Group', 'group', 0, 0, NULL);",
+                )
+                .unwrap();
+        }
+
+        {
+            let archive = Archive::open_with_key(&path, &key).unwrap();
+            let parent = archive.chat("comm-1@g.us").unwrap().unwrap();
+            assert!(parent.is_parent_group);
+            assert!(!parent.is_default_sub_group);
+            assert_eq!(parent.parent_group_jid, None);
+            assert!(!parent.can_send());
+            assert!(archive.is_community("comm-1@g.us"));
+
+            let announce = archive.chat("ann-1@g.us").unwrap().unwrap();
+            assert!(!announce.is_parent_group);
+            assert!(announce.is_default_sub_group);
+            assert_eq!(announce.parent_group_jid.as_deref(), Some("comm-1@g.us"));
+
+            let sub = archive.chat("sub-1@g.us").unwrap().unwrap();
+            assert!(!sub.is_parent_group);
+            assert!(!sub.is_default_sub_group);
+            assert_eq!(sub.parent_group_jid.as_deref(), Some("comm-1@g.us"));
+            assert!(sub.can_send());
+
+            let empty_parent = archive.chat("empty-parent@g.us").unwrap().unwrap();
+            assert_eq!(empty_parent.parent_group_jid, None);
+
+            let plain = archive.chat("plain@g.us").unwrap().unwrap();
+            assert!(!plain.is_parent_group);
+            assert!(!plain.is_default_sub_group);
+            assert_eq!(plain.parent_group_jid, None);
+
+            archive
+                .set_group_community_meta("sub-1@g.us", None, false, false)
+                .unwrap();
+        }
+
+        {
+            let reopened = Archive::open_with_key(&path, &key).unwrap();
+            let parent = reopened.chat("comm-1@g.us").unwrap().unwrap();
+            assert!(parent.is_parent_group);
+            assert!(!parent.can_send());
+            let sub = reopened.chat("sub-1@g.us").unwrap().unwrap();
+            assert_eq!(sub.parent_group_jid, None);
+            assert!(!sub.is_default_sub_group);
+        }
+
+        let hybrid_path = dir.path().join("hybrid.db");
+        {
+            let connection = Connection::open(&hybrid_path).unwrap();
+            connection.execute_batch(SCHEMA).unwrap();
+            connection
+                .execute_batch(
+                    "ALTER TABLE chats ADD COLUMN is_community INTEGER NOT NULL DEFAULT 0;
+                     ALTER TABLE chats ADD COLUMN is_community_announce INTEGER NOT NULL DEFAULT 0;
+                     ALTER TABLE chats ADD COLUMN community_parent TEXT;
+                     ALTER TABLE chats ADD COLUMN parent_group_jid TEXT;
+                     ALTER TABLE chats ADD COLUMN is_parent_group INTEGER NOT NULL DEFAULT 0;
+                     ALTER TABLE chats ADD COLUMN is_default_sub_group INTEGER NOT NULL DEFAULT 0;
+                     INSERT INTO chats (
+                         id, name, kind,
+                         is_community, is_community_announce, community_parent,
+                         is_parent_group, is_default_sub_group, parent_group_jid
+                     ) VALUES
+                         ('keep-parent@g.us', 'Keep Parent', 'group', 0, 0, NULL, 1, 0, NULL),
+                         ('keep-sub@g.us', 'Keep Sub', 'group', 0, 0, 'old-comm@g.us', 0, 1, 'new-comm@g.us'),
+                         ('fill-sub@g.us', 'Fill Sub', 'group', 0, 1, 'legacy-comm@g.us', 0, 0, '');",
+                )
+                .unwrap();
+        }
+
+        let hybrid = Archive::open_with_key(&hybrid_path, &key).unwrap();
+        let keep_parent = hybrid.chat("keep-parent@g.us").unwrap().unwrap();
+        assert!(keep_parent.is_parent_group);
+        assert!(!keep_parent.is_default_sub_group);
+        assert_eq!(keep_parent.parent_group_jid, None);
+
+        let keep_sub = hybrid.chat("keep-sub@g.us").unwrap().unwrap();
+        assert!(!keep_sub.is_parent_group);
+        assert!(keep_sub.is_default_sub_group);
+        assert_eq!(keep_sub.parent_group_jid.as_deref(), Some("new-comm@g.us"));
+
+        let fill_sub = hybrid.chat("fill-sub@g.us").unwrap().unwrap();
+        assert!(!fill_sub.is_parent_group);
+        assert!(fill_sub.is_default_sub_group);
+        assert_eq!(
+            fill_sub.parent_group_jid.as_deref(),
+            Some("legacy-comm@g.us")
+        );
+
+        let partial_path = dir.path().join("partial.db");
+        {
+            let connection = Connection::open(&partial_path).unwrap();
+            connection.execute_batch(SCHEMA).unwrap();
+            connection
+                .execute_batch(
+                    "ALTER TABLE chats ADD COLUMN community_parent TEXT;
+                     INSERT INTO chats (id, name, kind, community_parent)
+                     VALUES ('only-parent@g.us', 'Only Parent', 'group', 'comm-9@g.us');",
+                )
+                .unwrap();
+        }
+
+        let partial = Archive::open_with_key(&partial_path, &key).unwrap();
+        let only_parent = partial.chat("only-parent@g.us").unwrap().unwrap();
+        assert_eq!(only_parent.parent_group_jid.as_deref(), Some("comm-9@g.us"));
+        assert!(!only_parent.is_parent_group);
+        assert!(!only_parent.is_default_sub_group);
     }
 }
 
