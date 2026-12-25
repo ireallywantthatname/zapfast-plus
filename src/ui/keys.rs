@@ -313,7 +313,22 @@ pub fn handle(app: &mut App, ctx: &egui::Context) {
         } else if app.picker.is_some() || app.reaction_target.is_some() {
             actions.push(Action::ClosePicker);
         } else if app.page == Page::Status && !app.call_surface_open() {
-            actions.push(Action::Open(Page::Chats));
+            if app.gb.status_selected.is_some() && app.gb.status_viewers_open {
+                app.gb.status_viewers_open = false;
+            } else if app.gb.status_selected.is_some() {
+                app.video.stop();
+                app.gb.status_selected = None;
+                app.gb.status_video_started = None;
+                app.gb.status_video_failed = None;
+                app.gb.status_story_started = None;
+                app.gb.status_story_paused = false;
+                app.gb.status_viewers_open = false;
+                app.gb.status_reply_draft.clear();
+            } else if app.gb.status_show_composer {
+                app.gb.status_show_composer = false;
+            } else {
+                actions.push(Action::Open(Page::Chats));
+            }
         } else if app.selection.is_some() {
             // Taken here, the key never reaches the selection bar, and
             // would otherwise fall through to closing the chat.
@@ -1930,6 +1945,52 @@ mod tests {
         app.actions.clear();
         app.new_call = false;
         // Beside the history, the picked chat stays open on the way out.
+        escape(&mut app, &ctx);
+        assert!(matches!(
+            app.actions.as_slice(),
+            [Action::Open(Page::Chats)]
+        ));
+    }
+
+    #[test]
+    fn escape_on_status_page_closes_overlays_before_leaving_page() {
+        let root = tempfile::tempdir().unwrap();
+        let mut app = App::headless(
+            crate::paths::AppDirs::under(root.path()),
+            crate::settings::Settings::default(),
+        )
+        .0;
+        let ctx = egui::Context::default();
+        app.page = Page::Status;
+        app.gb.status_selected = Some("status-1".into());
+        app.gb.status_viewers_open = true;
+        app.gb.status_show_composer = true;
+        app.gb.status_story_started = Some(std::time::Instant::now());
+        app.gb.status_story_paused = true;
+        app.gb.status_video_started = Some("status-video-status-1".into());
+        app.gb.status_video_failed = Some("status-video-status-1".into());
+        app.gb.status_reply_draft = "nice".into();
+
+        escape(&mut app, &ctx);
+        assert!(!app.gb.status_viewers_open);
+        assert_eq!(app.gb.status_selected.as_deref(), Some("status-1"));
+        assert!(app.gb.status_show_composer);
+        assert!(app.actions.is_empty());
+
+        escape(&mut app, &ctx);
+        assert!(app.gb.status_selected.is_none());
+        assert!(app.gb.status_story_started.is_none());
+        assert!(!app.gb.status_story_paused);
+        assert!(app.gb.status_video_started.is_none());
+        assert!(app.gb.status_video_failed.is_none());
+        assert!(app.gb.status_reply_draft.is_empty());
+        assert!(app.gb.status_show_composer);
+        assert!(app.actions.is_empty());
+
+        escape(&mut app, &ctx);
+        assert!(!app.gb.status_show_composer);
+        assert!(app.actions.is_empty());
+
         escape(&mut app, &ctx);
         assert!(matches!(
             app.actions.as_slice(),
