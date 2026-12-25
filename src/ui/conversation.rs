@@ -85,6 +85,7 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
                 let veil = ui.painter().add(egui::Shape::Noop);
                 header(app, ui, &chat);
                 super::banner(app, ui);
+                super::gb::reminder_banner(app, ui);
                 super::voice_bar::show(app, ui);
                 let bar = ui.min_rect();
                 // Strongest at the top, both ease off from within the bar to
@@ -17263,6 +17264,77 @@ END:VCARD"
         };
         assert!(offers("pregnant", "🤰"));
         assert!(offers("thumbsup", "👍"));
+    }
+
+    #[test]
+    fn due_reminder_banner_renders_on_vibrant_and_non_vibrant_themes() {
+        fn drawn(shape: &egui::Shape, text: &str) -> bool {
+            match shape {
+                egui::Shape::Text(label) => label.galley.text() == text,
+                egui::Shape::Vec(shapes) => shapes.iter().any(|shape| drawn(shape, text)),
+                _ => false,
+            }
+        }
+        for (palette, expected_vibrant) in [(Palette::messages(), true), (Palette::dark(), false)] {
+            assert_eq!(palette.vibrant(), expected_vibrant);
+            let directory = tempfile::tempdir().unwrap();
+            let (mut app, _) = App::headless(
+                crate::paths::AppDirs::under(directory.path()),
+                crate::settings::Settings::default(),
+            );
+            app.palette = palette;
+            let chat = Chat::new("1@s.whatsapp.net".into(), "Ada".into());
+            app.chats.push(chat.clone());
+            app.open_chat = Some(chat.id.clone());
+            app.conversations
+                .insert(chat.id.clone(), Conversation::default());
+            app.gb.active_reminders.push(crate::gb::MessageReminder {
+                id: 1,
+                account_id: Some(app.account().id.clone()),
+                chat: chat.id.clone(),
+                chat_label: "Ada".into(),
+                message_id: "m1".into(),
+                preview: "Call back soon".into(),
+                remind_at: 0,
+            });
+            let ctx = egui::Context::default();
+            ctx.enable_accesskit();
+            crate::theme::install(&ctx);
+            let screen = Rect::from_min_size(egui::Pos2::ZERO, vec2(800.0, 600.0));
+            let mut output = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(screen),
+                    ..Default::default()
+                },
+                |ui| show(&mut app, ui),
+            );
+            output.textures_delta.clear();
+            let has_reminder_text = output
+                .shapes
+                .iter()
+                .any(|clipped| drawn(&clipped.shape, "Reminder (Ada): Call back soon"));
+            assert!(
+                has_reminder_text,
+                "vibrant={expected_vibrant}: reminder banner text not drawn"
+            );
+            let tree = output
+                .platform_output
+                .accesskit_update
+                .expect("accessibility tree");
+            let labels: Vec<_> = tree
+                .nodes
+                .iter()
+                .filter_map(|(_, node)| node.label())
+                .collect();
+            assert!(
+                labels.contains(&"Go to message"),
+                "vibrant={expected_vibrant}: {labels:?}"
+            );
+            assert!(
+                labels.contains(&"Dismiss"),
+                "vibrant={expected_vibrant}: {labels:?}"
+            );
+        }
     }
 }
 
