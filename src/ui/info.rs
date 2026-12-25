@@ -1210,6 +1210,9 @@ pub(crate) struct MemberList {
     chat: String,
     rows: Vec<(String, String)>,
     query: String,
+    role_filter: crate::gb::GroupMemberFilter,
+    cached_admins: Vec<String>,
+    cached_creators: Vec<String>,
     matches: Option<Vec<usize>>,
 }
 
@@ -1219,18 +1222,46 @@ impl MemberList {
             chat: chat.to_owned(),
             rows,
             query: String::new(),
+            role_filter: crate::gb::GroupMemberFilter::All,
+            cached_admins: Vec::new(),
+            cached_creators: Vec::new(),
             matches: None,
         }
     }
 
+    #[cfg(test)]
     fn filter(&mut self, query: &str) {
+        self.filter_with_roles(
+            query,
+            crate::gb::GroupMemberFilter::All,
+            &MemberRoles::default(),
+        );
+    }
+
+    fn filter_with_roles(
+        &mut self,
+        query: &str,
+        role_filter: crate::gb::GroupMemberFilter,
+        shared: &MemberRoles,
+    ) {
         let typed = query.trim();
-        if self.query == typed {
+        let roles_same = role_filter == crate::gb::GroupMemberFilter::All
+            || (self.cached_admins == shared.roles.admins
+                && self.cached_creators == shared.roles.creators);
+        if self.query == typed && self.role_filter == role_filter && roles_same {
             return;
         }
         self.query = typed.to_owned();
+        self.role_filter = role_filter;
+        if role_filter == crate::gb::GroupMemberFilter::All {
+            self.cached_admins.clear();
+            self.cached_creators.clear();
+        } else {
+            self.cached_admins = shared.roles.admins.clone();
+            self.cached_creators = shared.roles.creators.clone();
+        }
         let needle = crate::util::search_key(typed);
-        if needle.is_empty() {
+        if needle.is_empty() && role_filter == crate::gb::GroupMemberFilter::All {
             self.matches = None;
             return;
         }
@@ -1241,7 +1272,10 @@ impl MemberList {
             self.rows
                 .iter()
                 .enumerate()
-                .filter(|(_, (id, name))| member_matches(id, name, &needle, &digits))
+                .filter(|(_, (id, name))| {
+                    shared.matches_filter(id, role_filter)
+                        && (needle.is_empty() || member_matches(id, name, &needle, &digits))
+                })
                 .map(|(index, _)| index),
         );
     }
@@ -1256,6 +1290,24 @@ impl MemberList {
             .as_ref()
             .map_or(position, |rows| rows[position]);
         &self.rows[index]
+    }
+
+    fn iter_shown(&self) -> impl Iterator<Item = &(String, String)> {
+        (0..self.shown()).map(|position| self.row(position))
+    }
+}
+
+fn sync_group_member_chat(app: &mut App, ctx: &egui::Context, id: &str) {
+    let key = egui::Id::unique("gb-members-chat");
+    let previous = ctx.data(|data| data.get_temp::<String>(key));
+    if previous.as_deref().is_some_and(|prev| prev != id) {
+        app.gb.group_member_search.clear();
+        app.gb.group_member_filter = crate::gb::GroupMemberFilter::All;
+        app.gb.group_member_selected.clear();
+        app.gb.show_invite_qr = false;
+    }
+    if previous.as_deref() != Some(id) {
+        ctx.data_mut(|data| data.insert_temp(key, id.to_owned()));
     }
 }
 
@@ -1276,10 +1328,23 @@ fn take_members(app: &mut App, id: &str) -> MemberList {
 struct MemberPicks {
     open: Option<String>,
     change: Option<(String, crate::group_admin::MemberChange)>,
+    toggle_select: Option<String>,
+    preview_avatar: Option<(String, std::path::PathBuf)>,
 }
 
 impl MemberPicks {
     fn apply(self, app: &mut App, chat: &str) {
+        if let Some(member) = self.toggle_select
+            && !app.gb.group_member_selected.remove(&member)
+        {
+            app.gb.group_member_selected.insert(member);
+        }
+        if let Some((id, picture)) = self.preview_avatar {
+            app.actions.push(Action::PreviewProfilePicture {
+                id,
+                fallback: Some(picture),
+            });
+        }
         if let Some((member, change)) = self.change {
             app.actions.push(match change {
                 crate::group_admin::MemberChange::Remove => {
@@ -1303,6 +1368,7 @@ impl MemberPicks {
     }
 }
 
+#[derive(Default)]
 struct MemberRoles {
     roles: crate::group_admin::Roles,
     ours: Vec<String>,
@@ -1318,6 +1384,295 @@ impl MemberRoles {
             ours: app.our_ids().into_iter().map(str::to_owned).collect(),
         }
     }
+
+    fn is_creator(&self, member: &str) -> bool {
+        self.roles.creators.iter().any(|c| c == member)
+    }
+
+    fn is_admin(&self, member: &str) -> bool {
+        self.roles.is_admin(member)
+    }
+
+    fn is_any_admin(&self, member: &str) -> bool {
+        self.roles.is_admin(member) || self.is_creator(member)
+    }
+
+    fn matches_filter(&self, member: &str, filter: crate::gb::GroupMemberFilter) -> bool {
+        match filter {
+            crate::gb::GroupMemberFilter::All => true,
+            crate::gb::GroupMemberFilter::Admins => self.is_any_admin(member),
+            crate::gb::GroupMemberFilter::Members => !self.is_any_admin(member),
+        }
+    }
+
+    fn changes(&self, member: &str) -> Vec<crate::group_admin::MemberChange> {
+        let ours: Vec<&str> = self.ours.iter().map(String::as_str).collect();
+        self.roles.changes(member, &ours)
+    }
+}
+
+fn member_role_counts(members: &MemberList, shared: &MemberRoles) -> (usize, usize, usize) {
+    let total = members.rows.len();
+    let admins = members
+        .rows
+        .iter()
+        .filter(|(member, _)| shared.is_any_admin(member))
+        .count();
+    (total, admins, total.saturating_sub(admins))
+}
+
+fn format_member_list_text(members: &MemberList, shared: &MemberRoles) -> String {
+    members
+        .iter_shown()
+        .map(|(member, name)| {
+            let phone = crate::model::phone_of(member)
+                .map(|digits| format!(" (+{digits})"))
+                .unwrap_or_default();
+            let role_tag = if shared.is_creator(member) {
+                " [Creator]"
+            } else if shared.is_admin(member) {
+                " [Admin]"
+            } else {
+                ""
+            };
+            format!("{name}{phone}{role_tag}")
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+fn role_filter_chips(app: &mut App, ui: &mut egui::Ui, counts: (usize, usize, usize)) {
+    let palette = app.palette;
+    let locale = app.locale;
+    let (total_count, admin_count, regular_count) = counts;
+    ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing.x = 6.0;
+        let chips = [
+            (
+                crate::gb::GroupMemberFilter::All,
+                crate::i18n::gettext(locale, "All"),
+                total_count,
+            ),
+            (
+                crate::gb::GroupMemberFilter::Admins,
+                crate::i18n::gettext(locale, "Admins"),
+                admin_count,
+            ),
+            (
+                crate::gb::GroupMemberFilter::Members,
+                crate::i18n::gettext(locale, "Members"),
+                regular_count,
+            ),
+        ];
+        for (filter, label, count) in chips {
+            if widgets::filter_chip(
+                ui,
+                &palette,
+                label.as_ref(),
+                count,
+                app.gb.group_member_filter == filter,
+            )
+            .on_hover_cursor(egui::CursorIcon::PointingHand)
+            .clicked()
+            {
+                app.gb.group_member_filter = filter;
+            }
+        }
+    });
+}
+
+fn group_tools_toolbar(
+    app: &mut App,
+    ui: &mut egui::Ui,
+    id: &str,
+    members: &MemberList,
+    shared: &MemberRoles,
+    can_send: bool,
+    search_query: &str,
+) {
+    let palette = app.palette;
+    let locale = app.locale;
+    let active_filter = app.gb.group_member_filter;
+    ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing = vec2(4.0, 4.0);
+        if theme::soft_button(
+            ui,
+            &palette,
+            Some(Icon::Copy),
+            &crate::i18n::gettext(locale, "Copy list"),
+            false,
+        )
+        .clicked()
+        {
+            app.actions
+                .push(Action::CopyText(format_member_list_text(members, shared)));
+        }
+        if theme::soft_button(
+            ui,
+            &palette,
+            Some(Icon::Download),
+            &crate::i18n::gettext(locale, "Export CSV"),
+            false,
+        )
+        .clicked()
+        {
+            let filter_str = match active_filter {
+                crate::gb::GroupMemberFilter::All => "all",
+                crate::gb::GroupMemberFilter::Admins => "admins",
+                crate::gb::GroupMemberFilter::Members => "members",
+            };
+            app.gb.group_member_search = search_query.to_owned();
+            app.actions.push(Action::GbExportGroupMembersCsv {
+                chat: id.to_owned(),
+                filter: filter_str.to_owned(),
+            });
+        }
+        if theme::soft_button(
+            ui,
+            &palette,
+            Some(Icon::Refresh),
+            &crate::i18n::gettext(locale, "Refresh"),
+            false,
+        )
+        .clicked()
+        {
+            app.actions.push(Action::GbRefreshGroupInfo(id.to_owned()));
+        }
+        if can_send {
+            if theme::soft_button(
+                ui,
+                &palette,
+                Some(Icon::Users),
+                &crate::i18n::gettext(locale, "@all"),
+                false,
+            )
+            .clicked()
+            {
+                app.actions.push(Action::GbMentionAll(id.to_owned()));
+            }
+            if theme::soft_button(
+                ui,
+                &palette,
+                Some(Icon::Shield),
+                &crate::i18n::gettext(locale, "@admins"),
+                false,
+            )
+            .clicked()
+            {
+                app.actions.push(Action::GbMentionAdmins(id.to_owned()));
+            }
+        }
+    });
+}
+
+fn prune_selected_members(app: &mut App, members: &MemberList, shared: &MemberRoles) {
+    if shared.roles.manage {
+        app.gb.group_member_selected.retain(|selected_id| {
+            members.rows.iter().any(|(m, _)| m == selected_id)
+                && !shared.changes(selected_id).is_empty()
+        });
+    } else if !app.gb.group_member_selected.is_empty() {
+        app.gb.group_member_selected.clear();
+    }
+}
+
+fn bulk_member_bar(app: &mut App, ui: &mut egui::Ui, id: &str, shared: &MemberRoles) {
+    if !shared.roles.manage || app.gb.group_member_selected.is_empty() {
+        return;
+    }
+    let palette = app.palette;
+    let locale = app.locale;
+    let selected_count = app.gb.group_member_selected.len();
+    let to_promote: Vec<String> = app
+        .gb
+        .group_member_selected
+        .iter()
+        .filter(|m| !shared.is_admin(m))
+        .cloned()
+        .collect();
+    let to_demote: Vec<String> = app
+        .gb
+        .group_member_selected
+        .iter()
+        .filter(|m| shared.is_admin(m))
+        .cloned()
+        .collect();
+    let to_remove: Vec<String> = app.gb.group_member_selected.iter().cloned().collect();
+    Frame::new()
+        .fill(palette.accent.gamma_multiply(0.12))
+        .corner_radius(CornerRadius::same(6))
+        .inner_margin(Margin::symmetric(8, 6))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing = vec2(4.0, 4.0);
+                let count_text = crate::i18n::gettext(locale, "{count} selected")
+                    .replace("{count}", &selected_count.to_string());
+                theme::text(ui, count_text, theme::medium(12.0), palette.accent);
+                if !to_promote.is_empty()
+                    && theme::soft_button(
+                        ui,
+                        &palette,
+                        Some(Icon::Shield),
+                        &crate::i18n::gettext(locale, "Promote"),
+                        false,
+                    )
+                    .clicked()
+                {
+                    app.actions.push(Action::GbBulkGroupMembers {
+                        chat: id.to_owned(),
+                        members: to_promote.clone(),
+                        change: crate::group_admin::MemberChange::Promote,
+                    });
+                    app.gb.group_member_selected.clear();
+                }
+                if !to_demote.is_empty()
+                    && theme::soft_button(
+                        ui,
+                        &palette,
+                        Some(Icon::ShieldOff),
+                        &crate::i18n::gettext(locale, "Demote"),
+                        false,
+                    )
+                    .clicked()
+                {
+                    app.actions.push(Action::GbBulkGroupMembers {
+                        chat: id.to_owned(),
+                        members: to_demote.clone(),
+                        change: crate::group_admin::MemberChange::Demote,
+                    });
+                    app.gb.group_member_selected.clear();
+                }
+                if theme::soft_button(
+                    ui,
+                    &palette,
+                    Some(Icon::Trash),
+                    &crate::i18n::gettext(locale, "Remove"),
+                    false,
+                )
+                .clicked()
+                {
+                    app.actions.push(Action::GbBulkGroupMembers {
+                        chat: id.to_owned(),
+                        members: to_remove.clone(),
+                        change: crate::group_admin::MemberChange::Remove,
+                    });
+                    app.gb.group_member_selected.clear();
+                }
+                if theme::soft_button(
+                    ui,
+                    &palette,
+                    Some(Icon::X),
+                    &crate::i18n::gettext(locale, "Clear"),
+                    false,
+                )
+                .clicked()
+                {
+                    app.gb.group_member_selected.clear();
+                }
+            });
+        });
+    ui.add_space(4.0);
 }
 
 fn member_row(
@@ -1333,9 +1688,47 @@ fn member_row(
     let (rect, response) =
         ui.allocate_exact_size(egui::vec2(ui.available_width(), MEMBER_ROW), Sense::click());
     response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, name));
-    let admin = shared.roles.is_admin(member);
-    let ours: Vec<&str> = shared.ours.iter().map(String::as_str).collect();
-    let changes = shared.roles.changes(member, &ours);
+    let creator = shared.is_creator(member);
+    let admin = shared.is_admin(member);
+    let changes = shared.changes(member);
+    let selectable = shared.roles.manage && !changes.is_empty();
+    let is_selected = app.gb.group_member_selected.contains(member);
+    let check_offset = if shared.roles.manage { 22.0 } else { 0.0 };
+    let checkbox_clicked = if selectable {
+        let box_rect =
+            Rect::from_center_size(pos2(rect.left() + 10.0, rect.center().y), Vec2::splat(16.0));
+        let cb = ui
+            .interact(
+                box_rect.expand(3.0),
+                ui.scope_id().with(("member-select", member)),
+                Sense::click(),
+            )
+            .on_hover_cursor(egui::CursorIcon::PointingHand);
+        cb.widget_info(|| {
+            egui::WidgetInfo::selected(egui::Role::CheckBox, true, is_selected, name)
+        });
+        if ui.is_rect_visible(box_rect) {
+            if is_selected {
+                ui.painter().rect_filled(box_rect, 4.0, palette.accent);
+                theme::paint_icon(ui, Icon::Check, box_rect, 11.0, palette.on_accent);
+            } else {
+                ui.painter().rect_stroke(
+                    box_rect,
+                    4.0,
+                    Stroke::new(1.2, palette.secondary),
+                    egui::StrokeKind::Inside,
+                );
+            }
+        }
+        if cb.clicked() {
+            picks.toggle_select = Some(member.to_owned());
+            true
+        } else {
+            false
+        }
+    } else {
+        false
+    };
     let more = (!changes.is_empty()).then(|| {
         let spot = Rect::from_center_size(
             pos2(rect.right() - 14.0, rect.center().y),
@@ -1363,13 +1756,14 @@ fn member_row(
     #[cfg(any(test, feature = "demo"))]
     ui.ctx()
         .data_mut(|data| data.insert_temp(member_row_id(member), rect));
+    let mut avatar_clicked = false;
     if ui.is_rect_visible(rect) {
         if response.hovered() {
             ui.painter().rect_filled(rect, 6.0, palette.surface_hover);
         }
         let picture = app.avatar(member);
         let avatar = egui::Rect::from_center_size(
-            egui::pos2(rect.left() + 16.0, rect.center().y),
+            egui::pos2(rect.left() + check_offset + 16.0, rect.center().y),
             egui::Vec2::splat(24.0),
         );
         widgets::paint_avatar(
@@ -1380,6 +1774,24 @@ fn member_row(
             member,
             picture.as_deref(),
         );
+        if let Some(pic) = picture {
+            let view_photo_label = crate::i18n::gettext(locale, "View photo");
+            let avatar_resp = ui
+                .interact(
+                    avatar,
+                    ui.scope_id().with(("member-avatar", member)),
+                    Sense::click(),
+                )
+                .on_hover_cursor(egui::CursorIcon::PointingHand)
+                .on_hover_text(view_photo_label.as_ref());
+            avatar_resp.widget_info(|| {
+                egui::WidgetInfo::labeled(egui::Role::Button, true, view_photo_label.as_ref())
+            });
+            if avatar_resp.clicked() {
+                avatar_clicked = true;
+                picks.preview_avatar = Some((member.to_owned(), pic));
+            }
+        }
         let mut end = rect.right() - 4.0;
         if let Some(more) = &more {
             let color = if more.hovered() {
@@ -1394,12 +1806,17 @@ fn member_row(
             theme::paint_icon(ui, Icon::Ellipsis, more.rect, 16.0, color);
             end = more.rect.left() - 4.0;
         }
-        if admin {
+        if creator || admin {
+            let (badge_text, badge_color) = if creator {
+                (crate::i18n::gettext(locale, "Creator"), palette.link)
+            } else {
+                (crate::i18n::gettext(locale, "Group admin"), palette.accent)
+            };
             let tag = widgets::line(
                 ui,
-                &crate::i18n::gettext(locale, "Group admin"),
+                badge_text.as_ref(),
                 theme::regular(11.5),
-                palette.accent,
+                badge_color,
                 90.0,
                 1,
             );
@@ -1411,21 +1828,22 @@ fn member_row(
                 tag.size() + vec2(12.0, 4.0),
             );
             ui.painter()
-                .rect_filled(pill, 6.0, palette.accent.gamma_multiply(0.14));
-            tag.paint(ui, pill.min + vec2(6.0, 2.0), palette.accent);
+                .rect_filled(pill, 6.0, badge_color.gamma_multiply(0.14));
+            tag.paint(ui, pill.min + vec2(6.0, 2.0), badge_color);
             end = pill.left() - 6.0;
         }
+        let text_left = rect.left() + check_offset + 34.0;
         let line = widgets::line(
             ui,
             name,
             theme::regular(13.0),
             palette.text,
-            (end - rect.left() - 34.0).max(20.0),
+            (end - text_left).max(20.0),
             1,
         );
         line.paint(
             ui,
-            egui::pos2(rect.left() + 34.0, rect.center().y - line.size().y / 2.0),
+            egui::pos2(text_left, rect.center().y - line.size().y / 2.0),
             palette.text,
         );
     }
@@ -1442,9 +1860,11 @@ fn member_row(
             picks.change = Some((member.to_owned(), change));
         }
     }
-    if response
-        .on_hover_cursor(egui::CursorIcon::PointingHand)
-        .clicked()
+    if !checkbox_clicked
+        && !avatar_clicked
+        && response
+            .on_hover_cursor(egui::CursorIcon::PointingHand)
+            .clicked()
     {
         picks.open = Some(member.to_owned());
     }
@@ -1454,10 +1874,53 @@ fn members(app: &mut App, ui: &mut egui::Ui, shown: &Shown) {
     let palette = app.palette;
     let locale = app.locale;
     let id = shown.id.as_str();
-    let members = take_members(app, id);
-    let heading = crate::i18n::gettext(app.locale, "Members ({})")
-        .replace("{}", &members.rows.len().to_string());
-    theme::text(ui, heading, theme::medium(12.5), palette.secondary);
+    sync_group_member_chat(app, ui.ctx(), id);
+    let mut members = take_members(app, id);
+    let tools_id = egui::Id::unique(("gb-group-tools-open", id));
+    let tools_override = ui.ctx().data(|data| data.get_temp::<bool>(tools_id));
+    let tools_active = !app.gb.group_member_search.is_empty()
+        || app.gb.group_member_filter != crate::gb::GroupMemberFilter::All
+        || !app.gb.group_member_selected.is_empty();
+    let tools_expanded = match tools_override {
+        Some(open) => open || tools_active,
+        None => members.rows.len() > 8 || tools_active,
+    };
+    let heading =
+        crate::i18n::gettext(locale, "Members ({})").replace("{}", &members.rows.len().to_string());
+    let heading_rect = theme::text(ui, heading, theme::medium(12.5), palette.secondary).rect;
+    let tip = if tools_expanded {
+        crate::i18n::gettext(locale, "Hide group tools")
+    } else {
+        crate::i18n::gettext(locale, "Search, filter & group tools")
+    };
+    let toggle_rect = Rect::from_center_size(
+        pos2(ui.max_rect().right() - 10.0, heading_rect.center().y),
+        vec2(20.0, 18.0),
+    );
+    let resp = ui.interact(toggle_rect, tools_id.with("btn"), Sense::click());
+    resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, tip.as_ref()));
+    let tint = if tools_expanded {
+        palette.accent
+    } else if resp.hovered() {
+        palette.text
+    } else {
+        palette.secondary
+    };
+    if ui.is_rect_visible(toggle_rect) {
+        theme::paint_icon(ui, Icon::Search, toggle_rect, 13.0, tint);
+    }
+    if resp
+        .on_hover_cursor(egui::CursorIcon::PointingHand)
+        .on_hover_text(tip.as_ref())
+        .clicked()
+    {
+        let next = !tools_expanded;
+        if !next {
+            app.gb.group_member_search.clear();
+            app.gb.group_member_filter = crate::gb::GroupMemberFilter::All;
+        }
+        ui.ctx().data_mut(|data| data.insert_temp(tools_id, next));
+    }
     ui.add_space(4.0);
     if shown.can_add {
         let label = crate::i18n::gettext(locale, "Add members");
@@ -1474,14 +1937,57 @@ fn members(app: &mut App, ui: &mut egui::Ui, shown: &Shown) {
         ui.add_space(4.0);
     }
     let shared = MemberRoles::of(app, id);
+    let can_send = app.chat(id).is_some_and(crate::model::Chat::can_send);
+    let counts = member_role_counts(&members, &shared);
+    if tools_expanded {
+        let hint = crate::i18n::gettext(locale, "Search members…");
+        let width = ui.available_width();
+        let mut search = std::mem::take(&mut app.gb.group_member_search);
+        widgets::search_field(
+            ui,
+            locale,
+            &palette,
+            egui::Id::unique(("group-member-search", id)),
+            &mut search,
+            &hint,
+            width,
+        );
+        app.gb.group_member_search = search;
+        ui.add_space(4.0);
+        role_filter_chips(app, ui, counts);
+        ui.add_space(4.0);
+    }
+    members.filter_with_roles(
+        &app.gb.group_member_search,
+        app.gb.group_member_filter,
+        &shared,
+    );
+    if tools_expanded {
+        let search_query = app.gb.group_member_search.clone();
+        group_tools_toolbar(app, ui, id, &members, &shared, can_send, &search_query);
+        ui.add_space(4.0);
+    }
+    prune_selected_members(app, &members, &shared);
+    bulk_member_bar(app, ui, id, &shared);
     let mut picks = MemberPicks::default();
-    ui.scope(|ui| {
-        ui.spacing_mut().item_spacing.y = 0.0;
-        for (member, name) in members.rows.iter().take(MEMBERS_SHOWN) {
-            member_row(app, ui, &shared, member, name, &mut picks);
-        }
-    });
-    let more = members.rows.len().saturating_sub(MEMBERS_SHOWN);
+    let shown_count = members.shown();
+    if shown_count == 0 {
+        theme::text(
+            ui,
+            crate::i18n::gettext(locale, "No matching contacts"),
+            theme::regular(13.0),
+            palette.secondary,
+        );
+    } else {
+        ui.scope(|ui| {
+            ui.spacing_mut().item_spacing.y = 0.0;
+            for position in 0..shown_count.min(MEMBERS_SHOWN) {
+                let (member, name) = members.row(position);
+                member_row(app, ui, &shared, member, name, &mut picks);
+            }
+        });
+    }
+    let more = shown_count.saturating_sub(MEMBERS_SHOWN);
     app.info_members = Some(members);
     if more > 0 {
         ui.add_space(4.0);
@@ -1645,8 +2151,11 @@ fn members_view(app: &mut App, ui: &mut egui::Ui, chat: &str) {
         Action::ShowInfo(InfoView::Overview),
         focus_back,
     );
+    sync_group_member_chat(app, ui.ctx(), chat);
     let mut members = take_members(app, chat);
     let shared = MemberRoles::of(app, chat);
+    let can_send = app.chat(chat).is_some_and(crate::model::Chat::can_send);
+    let counts = member_role_counts(&members, &shared);
     let mut picks = MemberPicks::default();
     Frame::new()
         .inner_margin(Margin {
@@ -1670,9 +2179,17 @@ fn members_view(app: &mut App, ui: &mut egui::Ui, chat: &str) {
             )
             .tab_stop(Stop::InfoControl(MEMBER_SEARCH_STOP));
             app.info_member_search = search;
+            ui.add_space(6.0);
+            role_filter_chips(app, ui, counts);
+            members.filter_with_roles(&app.info_member_search, app.gb.group_member_filter, &shared);
+            ui.add_space(4.0);
+            let search_query = app.info_member_search.clone();
+            group_tools_toolbar(app, ui, chat, &members, &shared, can_send, &search_query);
+            ui.add_space(4.0);
+            prune_selected_members(app, &members, &shared);
+            bulk_member_bar(app, ui, chat, &shared);
         });
-    ui.add_space(8.0);
-    members.filter(&app.info_member_search);
+    ui.add_space(4.0);
     let shown = members.shown();
     #[cfg(any(test, feature = "demo"))]
     ui.ctx()
@@ -3367,5 +3884,320 @@ mod tests {
             .collect();
         assert_eq!(names, ["alpha", "Zeta"]);
         assert!(super::groups_in_common(&app, "9@s.whatsapp.net").is_empty());
+    }
+
+    #[test]
+    fn member_list_filters_by_role_and_formats_copy_list() {
+        use crate::gb::GroupMemberFilter;
+        let creator = "111@s.whatsapp.net";
+        let admin = "222@s.whatsapp.net";
+        let regular = "333@s.whatsapp.net";
+        let shared = super::MemberRoles {
+            roles: crate::group_admin::Roles {
+                manage: true,
+                admins: vec![creator.into(), admin.into()],
+                creators: vec![creator.into()],
+            },
+            ours: vec![creator.into()],
+        };
+        let mut list = super::MemberList::new(
+            "1@g.us",
+            vec![
+                (creator.into(), "Alice".into()),
+                (admin.into(), "Bob".into()),
+                (regular.into(), "Cara".into()),
+            ],
+        );
+        assert_eq!(super::member_role_counts(&list, &shared), (3, 2, 1));
+
+        list.filter_with_roles("", GroupMemberFilter::Admins, &shared);
+        assert_eq!(list.shown(), 2);
+        assert_eq!(list.row(0).0, creator);
+        assert_eq!(list.row(1).0, admin);
+        assert_eq!(
+            super::format_member_list_text(&list, &shared),
+            "Alice (+111) [Creator]\nBob (+222) [Admin]"
+        );
+
+        list.filter_with_roles("bob", GroupMemberFilter::Admins, &shared);
+        assert_eq!(list.shown(), 1);
+        assert_eq!(list.row(0).0, admin);
+
+        list.filter_with_roles("", GroupMemberFilter::Members, &shared);
+        assert_eq!(list.shown(), 1);
+        assert_eq!(list.row(0).0, regular);
+        assert_eq!(
+            super::format_member_list_text(&list, &shared),
+            "Cara (+333)"
+        );
+
+        list.filter_with_roles("", GroupMemberFilter::All, &shared);
+        assert_eq!(list.shown(), 3);
+        assert!(list.matches.is_none());
+    }
+
+    #[test]
+    fn prune_selected_members_drops_unmanageable_and_clears_for_non_admins() {
+        let directory = tempfile::tempdir().unwrap();
+        let (mut app, _events) = crate::app::App::headless(
+            crate::paths::AppDirs::under(directory.path()),
+            crate::settings::Settings::default(),
+        );
+        let creator = "111@s.whatsapp.net";
+        let me = "222@s.whatsapp.net";
+        let admin = "333@s.whatsapp.net";
+        let regular = "444@s.whatsapp.net";
+        let list = super::MemberList::new(
+            "1@g.us",
+            vec![
+                (creator.into(), "Creator".into()),
+                (me.into(), "Me".into()),
+                (admin.into(), "Admin".into()),
+                (regular.into(), "Regular".into()),
+            ],
+        );
+        let mut shared = super::MemberRoles {
+            roles: crate::group_admin::Roles {
+                manage: true,
+                admins: vec![creator.into(), me.into(), admin.into()],
+                creators: vec![creator.into()],
+            },
+            ours: vec![me.into()],
+        };
+        for id in [creator, me, admin, regular, "999@s.whatsapp.net"] {
+            app.gb.group_member_selected.insert(id.into());
+        }
+        super::prune_selected_members(&mut app, &list, &shared);
+        assert_eq!(app.gb.group_member_selected.len(), 2);
+        assert!(app.gb.group_member_selected.contains(admin));
+        assert!(app.gb.group_member_selected.contains(regular));
+
+        shared.roles.manage = false;
+        super::prune_selected_members(&mut app, &list, &shared);
+        assert!(app.gb.group_member_selected.is_empty());
+    }
+
+    #[test]
+    fn group_members_ui_renders_creator_badge_tools_bulk_bar_and_avatar_preview() {
+        use crate::gb::GroupMemberFilter;
+        use crate::group_admin::MemberChange;
+        use crate::model::{Action, Chat, GroupSettings, InfoView};
+
+        fn collect_texts(shape: &egui::Shape, out: &mut Vec<(String, egui::Rect)>) {
+            match shape {
+                egui::Shape::Text(text) => {
+                    let rect = egui::Rect::from_min_size(text.pos, text.galley.size());
+                    out.push((text.galley.text().to_owned(), rect));
+                }
+                egui::Shape::Vec(shapes) => {
+                    for child in shapes {
+                        collect_texts(child, out);
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        let directory = tempfile::tempdir().unwrap();
+        let (mut app, _events) = crate::app::App::headless(
+            crate::paths::AppDirs::under(directory.path()),
+            crate::settings::Settings::default(),
+        );
+        let group = "10@g.us";
+        let creator = "111@s.whatsapp.net";
+        let admin = "222@s.whatsapp.net";
+        let regular = "333@s.whatsapp.net";
+        app.me = Some(creator.into());
+        let mut chat = Chat::new(group.into(), "Team".into());
+        chat.admin = true;
+        chat.group_subject_known = true;
+        chat.participants = vec![creator.into(), admin.into(), regular.into()];
+        chat.group_settings = Some(GroupSettings {
+            announce: false,
+            members_add: true,
+            approval: false,
+            members_share_link: true,
+            admins: vec![creator.into(), admin.into()],
+            super_admins: vec![creator.into()],
+        });
+        app.chats.push(chat);
+        let avatar_path = directory.path().join("regular.jpg");
+        app.avatars
+            .insert(regular.into(), Some(avatar_path.clone()));
+        app.info = Some(crate::model::InfoPanel {
+            chat: group.into(),
+            view: InfoView::Members,
+        });
+
+        let ctx = egui::Context::default();
+        app.attach(&ctx);
+        let viewport = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(420.0, 720.0));
+        let run_members = |app: &mut crate::app::App, events: Vec<egui::Event>| {
+            let input = egui::RawInput {
+                screen_rect: Some(viewport),
+                events,
+                ..Default::default()
+            };
+            let mut out = ctx.run_ui(input, |ui| {
+                egui::CentralPanel::default().show(ui, |ui| {
+                    super::members_view(app, ui, group);
+                });
+            });
+            out.textures_delta.clear();
+            let mut texts = Vec::new();
+            for clipped in &out.shapes {
+                collect_texts(&clipped.shape, &mut texts);
+            }
+            texts
+        };
+        let click_at = |app: &mut crate::app::App, pos: egui::Pos2| {
+            run_members(
+                app,
+                vec![
+                    egui::Event::PointerMoved(pos),
+                    egui::Event::PointerButton {
+                        pos,
+                        button: egui::PointerButton::Primary,
+                        pressed: true,
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                ],
+            );
+            run_members(
+                app,
+                vec![
+                    egui::Event::PointerMoved(pos),
+                    egui::Event::PointerButton {
+                        pos,
+                        button: egui::PointerButton::Primary,
+                        pressed: false,
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                ],
+            )
+        };
+
+        let texts = run_members(&mut app, Vec::new());
+        for expected in [
+            "Creator",
+            "Group admin",
+            "Copy list",
+            "Export CSV",
+            "Refresh",
+            "@all",
+            "@admins",
+        ] {
+            assert!(
+                texts.iter().any(|(label, _)| label == expected),
+                "missing label {expected:?} in {texts:?}"
+            );
+        }
+
+        let pos_of = |texts: &[(String, egui::Rect)], needle: &str| {
+            texts
+                .iter()
+                .find(|(label, _)| label == needle)
+                .unwrap_or_else(|| panic!("missing {needle}"))
+                .1
+                .center()
+        };
+
+        app.actions.clear();
+        let texts = click_at(&mut app, pos_of(&texts, "Copy list"));
+        assert!(app.actions.iter().any(|action| matches!(
+            action,
+            Action::CopyText(body) if body.contains("[Creator]") && body.contains("[Admin]")
+        )));
+
+        app.actions.clear();
+        let texts = click_at(&mut app, pos_of(&texts, "Export CSV"));
+        assert!(app.actions.iter().any(|action| matches!(
+            action,
+            Action::GbExportGroupMembersCsv { chat, filter } if chat == group && filter == "all"
+        )));
+
+        app.actions.clear();
+        let texts = click_at(&mut app, pos_of(&texts, "Refresh"));
+        assert!(app.actions.iter().any(|action| matches!(
+            action,
+            Action::GbRefreshGroupInfo(chat) if chat == group
+        )));
+
+        app.actions.clear();
+        let texts = click_at(&mut app, pos_of(&texts, "@all"));
+        assert!(app.actions.iter().any(|action| matches!(
+            action,
+            Action::GbMentionAll(chat) if chat == group
+        )));
+
+        app.actions.clear();
+        let _texts = click_at(&mut app, pos_of(&texts, "@admins"));
+        assert!(app.actions.iter().any(|action| matches!(
+            action,
+            Action::GbMentionAdmins(chat) if chat == group
+        )));
+
+        app.gb.group_member_filter = GroupMemberFilter::Admins;
+        let _ = run_members(&mut app, Vec::new());
+        assert_eq!(
+            ctx.data(|data| data.get_temp::<usize>(super::member_matches_id())),
+            Some(2)
+        );
+        app.gb.group_member_filter = GroupMemberFilter::All;
+
+        app.gb.group_member_selected.insert(admin.into());
+        app.gb.group_member_selected.insert(regular.into());
+        let texts = run_members(&mut app, Vec::new());
+        app.actions.clear();
+        let _ = click_at(&mut app, pos_of(&texts, "Promote"));
+        assert!(app.actions.iter().any(|action| matches!(
+            action,
+            Action::GbBulkGroupMembers {
+                chat,
+                members,
+                change: MemberChange::Promote,
+            } if chat == group && members == &[regular.to_owned()]
+        )));
+        assert!(app.gb.group_member_selected.is_empty());
+
+        app.gb.group_member_selected.insert(admin.into());
+        let texts = run_members(&mut app, Vec::new());
+        app.actions.clear();
+        let _ = click_at(&mut app, pos_of(&texts, "Demote"));
+        assert!(app.actions.iter().any(|action| matches!(
+            action,
+            Action::GbBulkGroupMembers {
+                chat,
+                members,
+                change: MemberChange::Demote,
+            } if chat == group && members == &[admin.to_owned()]
+        )));
+        assert!(app.gb.group_member_selected.is_empty());
+
+        app.gb.group_member_selected.insert(regular.into());
+        let texts = run_members(&mut app, Vec::new());
+        app.actions.clear();
+        let _ = click_at(&mut app, pos_of(&texts, "Remove"));
+        assert!(app.actions.iter().any(|action| matches!(
+            action,
+            Action::GbBulkGroupMembers {
+                chat,
+                members,
+                change: MemberChange::Remove,
+            } if chat == group && members == &[regular.to_owned()]
+        )));
+
+        let _ = run_members(&mut app, Vec::new());
+        let row_rect = ctx
+            .data(|data| data.get_temp::<egui::Rect>(super::member_row_id(regular)))
+            .expect("regular member row");
+        let avatar_center = egui::pos2(row_rect.left() + 22.0 + 16.0, row_rect.center().y);
+        app.actions.clear();
+        let _ = click_at(&mut app, avatar_center);
+        assert!(app.actions.iter().any(|action| matches!(
+            action,
+            Action::PreviewProfilePicture { id, fallback }
+                if id == regular && fallback.as_ref() == Some(&avatar_path)
+        )));
     }
 }
