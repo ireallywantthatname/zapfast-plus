@@ -363,6 +363,12 @@ impl Worker {
                 chat,
                 samples,
                 quoting,
+            }
+            | Command::SendVoiceWithEffect {
+                chat,
+                samples,
+                quoting,
+                ..
             } => (chat, quoting, Unsent::Voice(samples)),
             Command::SendSticker { chat, quoting, .. }
             | Command::StickerMade {
@@ -704,5 +710,31 @@ mod tests {
                 .try_iter()
                 .any(|e| matches!(e, Event::Blocklist { error: Some(_), .. }))
         );
+    }
+
+    #[tokio::test]
+    async fn blocked_voice_with_effect_preserves_samples_and_quote() {
+        let (mut worker, events, _, _) = super::super::receipt_tests::worker();
+        worker.blocklist.ids = Some([PEER.into()].into());
+        let quoting = Some(crate::model::ReplyTarget::from("quoted-voice"));
+        let samples = vec![0.25, -0.5, 0.75];
+        worker
+            .handle_command(Command::SendVoiceWithEffect {
+                chat: PEER.into(),
+                samples: samples.clone(),
+                quoting: quoting.clone(),
+                effect: crate::voice::VoiceEffect::Robot,
+            })
+            .await;
+        let events: Vec<_> = events.try_iter().collect();
+        assert!(matches!(
+            events.as_slice(),
+            [Event::SendRefused {
+                chat,
+                quoting: target,
+                unsent: Unsent::Voice(returned),
+                reason: Refusal::Blocked,
+            }] if chat == PEER && target == &quoting && returned == &samples
+        ));
     }
 }
