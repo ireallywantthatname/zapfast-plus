@@ -77,6 +77,7 @@ pub struct DistroPrepared {
 
 /// Builds a proxy-aware blocking HTTP client for GitHub release API and asset downloads.
 fn http_client() -> Result<reqwest::blocking::Client> {
+    crate::proxy::https_ready();
     let mut builder = reqwest::blocking::Client::builder()
         .user_agent(format!("ZapFastPlus/{}", env!("CARGO_PKG_VERSION")));
     if let Some(proxy) = crate::proxy::reqwest_proxy() {
@@ -742,6 +743,12 @@ mod tests {
     #[test]
     fn the_updater_starts_on_github() {
         assert!(updater().unwrap().source().is_github());
+    }
+
+    #[test]
+    fn http_client_installs_crypto_provider_and_builds() {
+        assert!(http_client().is_ok());
+        assert!(rustls::crypto::CryptoProvider::get_default().is_some());
     }
 
     #[test]
