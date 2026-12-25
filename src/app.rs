@@ -1365,12 +1365,20 @@ impl App {
     }
 
     fn set_pending_view_once(&mut self, view_once: bool) {
+        let mut requeue = None;
         if view_once
-            && let [Staged { item, .. }] = self.pending.as_mut_slice()
+            && let [Staged { id, item, preview }] = self.pending.as_mut_slice()
             && let Pending::Document(path) = item
             && Pending::is_view_once_media_file(path)
         {
-            *item = Pending::File(path.clone());
+            let path = path.clone();
+            if preview.is_none() && Pending::is_picture_file(&path) {
+                requeue = Some((*id, path.clone()));
+            }
+            *item = Pending::File(path);
+        }
+        if let Some((id, path)) = requeue {
+            self.queue_file_preview(id, path);
         }
         self.pending_view_once = view_once && self.pending_supports_view_once();
     }
@@ -12296,16 +12304,24 @@ impl App {
                     .retain(|upload| upload.chat != chat || !upload.gate.cancel());
             }
             Action::SetPendingAsDocuments(as_docs) => {
+                let mut requeue = Vec::new();
                 for staged in &mut self.pending {
                     match &staged.item {
                         Pending::File(path) if as_docs => {
                             staged.item = Pending::Document(path.clone());
                         }
                         Pending::Document(path) if !as_docs => {
-                            staged.item = Pending::File(path.clone());
+                            let path = path.clone();
+                            if staged.preview.is_none() && Pending::is_picture_file(&path) {
+                                requeue.push((staged.id, path.clone()));
+                            }
+                            staged.item = Pending::File(path);
                         }
                         _ => {}
                     }
+                }
+                for (id, path) in requeue {
+                    self.queue_file_preview(id, path);
                 }
                 if as_docs {
                     self.pending_view_once = false;
@@ -37632,5 +37648,40 @@ mod app_lock_tests {
                 .media_visibility_for_account(&id_b, shared_chat)
                 .hide_in_chat
         );
+    }
+
+    #[test]
+    fn set_pending_as_documents_requeues_file_preview_when_toggled_back() {
+        let ctx = egui::Context::default();
+        let mut app = unlocked_app();
+
+        let doc_photo_id = app.stage(Pending::Document(PathBuf::from("/tmp/doc-photo.jpg")));
+        let toggle_photo_id = app.stage(Pending::File(PathBuf::from("/tmp/toggle-photo.png")));
+        let loaded_photo_id = app.stage(Pending::File(PathBuf::from("/tmp/loaded-photo.webp")));
+        let pdf_id = app.stage(Pending::Document(PathBuf::from("/tmp/notes.pdf")));
+
+        app.staged_anywhere(loaded_photo_id).unwrap().preview = Some(std::sync::Arc::new(
+            egui::ColorImage::filled([1, 1], egui::Color32::WHITE),
+        ));
+        assert!(app.file_preview_pending.is_empty());
+
+        app.apply(Action::SetPendingAsDocuments(true), &ctx);
+        assert!(
+            app.pending
+                .iter()
+                .all(|staged| matches!(staged.item, Pending::Document(_)))
+        );
+        assert!(app.file_preview_pending.is_empty());
+
+        app.apply(Action::SetPendingAsDocuments(false), &ctx);
+        assert!(
+            app.pending
+                .iter()
+                .all(|staged| matches!(staged.item, Pending::File(_)))
+        );
+        assert!(app.file_preview_pending.contains_key(&doc_photo_id));
+        assert!(app.file_preview_pending.contains_key(&toggle_photo_id));
+        assert!(!app.file_preview_pending.contains_key(&loaded_photo_id));
+        assert!(!app.file_preview_pending.contains_key(&pdf_id));
     }
 }
