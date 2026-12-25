@@ -14802,7 +14802,10 @@ fn selection_bar(app: &mut App, ui: &mut egui::Ui, chat: &str, selected: &[Strin
                         .messages
                         .iter()
                         .filter(|message| selected.contains(&message.id))
-                        .all(crate::app::can_forward)
+                        .all(|message| {
+                            crate::app::can_forward(message)
+                                && !app.is_strict_view_once_message(chat, &message.id)
+                        })
                 });
             let forward = ui
                 .add_enabled_ui(can_forward, |ui| {
@@ -17842,6 +17845,147 @@ mod reaction_tests {
         assert!(sticker_should_animate(true, false, true));
         assert!(!sticker_should_animate(false, true, false));
         assert!(!sticker_should_animate(false, false, true));
+    }
+
+    #[test]
+    fn selection_bar_disables_forward_for_strict_view_once_messages() {
+        let directory = tempfile::tempdir().unwrap();
+        let (mut app, _) = App::headless(
+            crate::paths::AppDirs::under(directory.path()),
+            crate::settings::Settings::default(),
+        );
+        let chat = "a@s.whatsapp.net";
+        let normal = Message {
+            id: "normal".into(),
+            chat: chat.into(),
+            sender: chat.into(),
+            from_me: false,
+            content: Content::text("hello"),
+            ..with_reactions(Vec::new())
+        };
+        let view_once = Message {
+            id: "vo-photo".into(),
+            chat: chat.into(),
+            sender: chat.into(),
+            from_me: false,
+            content: Content::Image {
+                caption: None,
+                media: Media {
+                    view_once: true,
+                    album: None,
+                    mime: "image/jpeg".into(),
+                    size: 10,
+                    width: None,
+                    height: None,
+                    path: None,
+                    state: MediaState::Idle,
+                },
+                motion: None,
+            },
+            ..with_reactions(Vec::new())
+        };
+        app.conversations.insert(
+            chat.into(),
+            Conversation {
+                messages: vec![normal, view_once],
+                ..Default::default()
+            },
+        );
+
+        let click_forward = |app: &mut App, selected: &[String]| -> Vec<Action> {
+            app.actions.clear();
+            let ctx = egui::Context::default();
+            ctx.enable_accesskit();
+            crate::theme::install(&ctx);
+            let screen = Rect::from_min_size(egui::Pos2::ZERO, vec2(600.0, 80.0));
+            let mut first = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(screen),
+                    ..Default::default()
+                },
+                |ui| selection_bar(app, ui, chat, selected),
+            );
+            first.textures_delta.clear();
+            let tree = first
+                .platform_output
+                .accesskit_update
+                .expect("accessibility tree");
+            let rect = tree
+                .nodes
+                .iter()
+                .find_map(|(_, node)| {
+                    if node.label() == Some("Forward…") {
+                        let b = node.bounds()?;
+                        Some(Rect::from_min_max(
+                            pos2(b.x0 as f32, b.y0 as f32),
+                            pos2(b.x1 as f32, b.y1 as f32),
+                        ))
+                    } else {
+                        None
+                    }
+                })
+                .expect("Forward button in selection bar");
+            let pos = rect.center();
+            let mut second = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(screen),
+                    events: vec![
+                        egui::Event::PointerMoved(pos),
+                        egui::Event::PointerButton {
+                            pos,
+                            button: egui::PointerButton::Primary,
+                            pressed: true,
+                            modifiers: Modifiers::NONE,
+                        },
+                        egui::Event::PointerButton {
+                            pos,
+                            button: egui::PointerButton::Primary,
+                            pressed: false,
+                            modifiers: Modifiers::NONE,
+                        },
+                    ],
+                    ..Default::default()
+                },
+                |ui| selection_bar(app, ui, chat, selected),
+            );
+            second.textures_delta.clear();
+            std::mem::take(&mut app.actions)
+        };
+
+        app.settings
+            .gb
+            .set_view_once_mode(crate::gb::ViewOnceMode::StrictOnce);
+        let selected_vo = vec!["vo-photo".to_owned()];
+        assert!(
+            click_forward(&mut app, &selected_vo).is_empty(),
+            "strict view-once selection must disable Forward"
+        );
+
+        let selected_mixed = vec!["normal".to_owned(), "vo-photo".to_owned()];
+        assert!(
+            click_forward(&mut app, &selected_mixed).is_empty(),
+            "mixed selection containing strict view-once must disable Forward"
+        );
+
+        let selected_normal = vec!["normal".to_owned()];
+        assert_eq!(
+            click_forward(&mut app, &selected_normal),
+            vec![Action::ShowDialog(Dialog::Forward {
+                chat: chat.to_owned(),
+                messages: selected_normal,
+            })]
+        );
+
+        app.settings
+            .gb
+            .set_view_once_mode(crate::gb::ViewOnceMode::Preserve);
+        assert_eq!(
+            click_forward(&mut app, &selected_vo),
+            vec![Action::ShowDialog(Dialog::Forward {
+                chat: chat.to_owned(),
+                messages: selected_vo,
+            })]
+        );
     }
 }
 
