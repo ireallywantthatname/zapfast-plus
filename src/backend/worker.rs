@@ -7832,7 +7832,7 @@ impl Worker {
                     if let Some(edited) = protocol.edited_message.as_option()
                         && let Some(mut content) = classify_with_options(
                             edited,
-                            self.gb.receives_view_once_for(&canonical),
+                            !from_me && self.gb.receives_view_once_for(&canonical),
                         )
                     {
                         let mentions =
@@ -7902,7 +7902,7 @@ impl Worker {
             return;
         }
         let canonical_chat = self.canonical_str(&chat);
-        let allow_view_once = self.gb.receives_view_once_for(&canonical_chat);
+        let allow_view_once = !from_me && self.gb.receives_view_once_for(&canonical_chat);
         let Some(mut content) = classify_with_options(message, allow_view_once) else {
             return;
         };
@@ -26786,6 +26786,87 @@ mod tests {
                 once: Some(crate::model::OnceMedia::Photo),
                 ..
             }
+        ));
+    }
+
+    #[tokio::test]
+    async fn live_ingest_gates_view_once_preservation_on_incoming_messages() {
+        let (mut worker, _events, _commands, _wa) = receipt_tests::worker();
+        let cfg = crate::gb::GbWorkerConfig {
+            preserve_view_once: true,
+            ..Default::default()
+        };
+        worker.handle_command(Command::SetGbConfig(cfg)).await;
+
+        let make_view_once_photo = || {
+            let mut msg = wa::Message::default();
+            msg.view_once_message_v2 = MessageField::some({
+                let mut wrapper = wa::message::FutureProofMessage::default();
+                wrapper.message = MessageField::some({
+                    let mut inner = wa::Message::default();
+                    inner.image_message = MessageField::some({
+                        let mut img = wa::message::ImageMessage::default();
+                        img.mimetype = Some("image/jpeg".into());
+                        img.view_once = Some(true);
+                        img.media_key = Some(vec![7u8; 32]);
+                        img.file_enc_sha256 = Some(vec![8u8; 32]);
+                        img.direct_path = Some("/v/t62.7118-24/live-vo".into());
+                        img
+                    });
+                    inner
+                });
+                wrapper
+            });
+            msg
+        };
+
+        let make_info = |id: &str, is_from_me: bool| MessageInfo {
+            id: id.into(),
+            source: MessageSource {
+                chat: "201@s.whatsapp.net".parse().unwrap(),
+                sender: if is_from_me {
+                    "100@s.whatsapp.net".parse().unwrap()
+                } else {
+                    "201@s.whatsapp.net".parse().unwrap()
+                },
+                is_from_me,
+                ..Default::default()
+            },
+            timestamp: whatsapp_rust::wacore::time::from_secs(200).unwrap(),
+            ..Default::default()
+        };
+
+        worker.ingest(
+            &Arc::new(make_view_once_photo()),
+            &make_info("vo-out", true),
+        );
+        worker.ingest(
+            &Arc::new(make_view_once_photo()),
+            &make_info("vo-in", false),
+        );
+
+        let outgoing = worker
+            .archive
+            .message("201@s.whatsapp.net", "vo-out")
+            .unwrap()
+            .unwrap();
+        assert!(matches!(
+            outgoing.content,
+            Content::PhoneOnly {
+                view_once: true,
+                once: Some(crate::model::OnceMedia::Photo),
+                ..
+            }
+        ));
+
+        let incoming = worker
+            .archive
+            .message("201@s.whatsapp.net", "vo-in")
+            .unwrap()
+            .unwrap();
+        assert!(matches!(
+            &incoming.content,
+            Content::Image { media, .. } if media.view_once
         ));
     }
 
