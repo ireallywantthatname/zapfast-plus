@@ -4020,21 +4020,7 @@ impl Worker {
         };
         match verdict {
             link_watch::Verdict::Healthy => {
-                // Sweep any outgoing message stuck at Pending (clock) for > 90s.
-                if let Ok(stale) = self
-                    .archive
-                    .fail_stale_pending(crate::util::now().saturating_sub(90))
-                {
-                    let mut touched = HashSet::new();
-                    for (chat, id) in stale {
-                        self.awaiting_ack.remove(&id);
-                        self.emit_message(&chat, &id);
-                        touched.insert(chat);
-                    }
-                    for chat in touched {
-                        self.emit_chat(&chat);
-                    }
-                }
+                self.fail_stale_pending(crate::util::now().saturating_sub(90));
                 return;
             }
             link_watch::Verdict::Slept(asleep) => {
@@ -4055,6 +4041,21 @@ impl Worker {
         }
         self.set_status(LinkStatus::Connecting);
         tokio::spawn(async move { client.reconnect_immediately().await });
+    }
+
+    fn fail_stale_pending(&mut self, cutoff_ts: i64) {
+        let active: Vec<&str> = self.sticker_uploads.keys().map(String::as_str).collect();
+        if let Ok(stale) = self.archive.fail_stale_pending(cutoff_ts, &active) {
+            let mut touched = HashSet::new();
+            for (chat, id) in stale {
+                self.awaiting_ack.remove(&id);
+                self.emit_message(&chat, &id);
+                touched.insert(chat);
+            }
+            for chat in touched {
+                self.emit_chat(&chat);
+            }
+        }
     }
 
     fn set_syncing(&mut self, syncing: bool) {
@@ -4121,7 +4122,7 @@ impl Worker {
         // Any outgoing message still marked Pending (clock) from a previous
         // process run will never get an in-flight completion; mark it Failed
         // so the user can retry it with one click instead of seeing a stuck clock.
-        let _ = self.archive.fail_stale_pending(crate::util::now());
+        let _ = self.archive.fail_stale_pending(crate::util::now(), &[]);
         if self.me_pn.is_some() || self.me_lid.is_some() {
             self.emit(self.me_event());
         }
@@ -17494,7 +17495,7 @@ impl Worker {
             Some(turn) => Some(turn.done),
             None => None,
         };
-        self.sticker_uploads.remove(&row.id);
+        let prefiled = self.sticker_uploads.remove(&row.id).is_some();
         // A row filed before its upload, like a sticker's, may have moved to
         // the chat's phone number since.
         let chat = self.canonical_str(&chat);
@@ -17509,6 +17510,11 @@ impl Worker {
         {
             self.settle_unsent(&chat, &row.id);
             return;
+        }
+        match self.archive.message(&chat, &row.id) {
+            Ok(Some(existing)) if existing.status != Delivery::Pending => return,
+            Ok(None) if prefiled => return,
+            _ => {}
         }
         let id = row.id.clone();
         if let Err(error) = self.store_and_send(chat.clone(), row, raw, done) {

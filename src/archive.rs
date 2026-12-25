@@ -3843,21 +3843,34 @@ impl Archive {
 
     /// Marks stale outgoing `Pending` (clock) messages older than `cutoff_ts`
     /// as `Failed` so interrupted sends never stay stuck on the clock icon.
-    pub fn fail_stale_pending(&self, cutoff_ts: i64) -> Result<Vec<(String, String)>> {
-        let mut statement = self.connection.prepare(
-            "SELECT chat, id FROM messages
-             WHERE from_me = 1 AND status = 1 AND timestamp <= ?1",
-        )?;
-        let rows: Vec<(String, String)> = statement
-            .query_map(params![cutoff_ts], |row| Ok((row.get(0)?, row.get(1)?)))?
-            .collect::<Result<Vec<_>>>()?;
+    pub fn fail_stale_pending(
+        &self,
+        cutoff_ts: i64,
+        exclude_ids: &[&str],
+    ) -> Result<Vec<(String, String)>> {
+        let excluded = serde_json::to_string(exclude_ids).unwrap_or_else(|_| "[]".to_owned());
+        let batch = Batch::begin(&self.connection)?;
+        let rows: Vec<(String, String)> = {
+            let mut statement = batch.prepare(
+                "SELECT chat, id FROM messages
+                 WHERE from_me = 1 AND status = 1 AND timestamp <= ?1
+                   AND id NOT IN (SELECT value FROM json_each(?2))",
+            )?;
+            statement
+                .query_map(params![cutoff_ts, &excluded], |row| {
+                    Ok((row.get(0)?, row.get(1)?))
+                })?
+                .collect::<Result<Vec<_>>>()?
+        };
         if !rows.is_empty() {
-            self.connection.execute(
+            batch.execute(
                 "UPDATE messages SET status = 6
-                 WHERE from_me = 1 AND status = 1 AND timestamp <= ?1",
-                params![cutoff_ts],
+                 WHERE from_me = 1 AND status = 1 AND timestamp <= ?1
+                   AND id NOT IN (SELECT value FROM json_each(?2))",
+                params![cutoff_ts, &excluded],
             )?;
         }
+        batch.commit()?;
         Ok(rows)
     }
 
@@ -8913,12 +8926,21 @@ mod media_path_tests {
         old_sent.status = Delivery::Sent;
         archive.insert_message(&old_sent, None).expect("sent");
 
-        let failed = archive.fail_stale_pending(now - 90).expect("sweep");
+        let mut uploading_pending = super::tests::message(chat, "p-uploading", now - 200, true);
+        uploading_pending.status = Delivery::Pending;
+        archive
+            .insert_message(&uploading_pending, None)
+            .expect("uploading");
+
+        let failed = archive
+            .fail_stale_pending(now - 90, &["p-uploading"])
+            .expect("sweep");
         assert_eq!(failed, vec![(chat.to_owned(), "p-old".to_owned())]);
 
         let loaded = archive.messages(chat, None, 10).expect("load");
         let status_of = |id: &str| loaded.iter().find(|m| m.id == id).unwrap().status;
         assert_eq!(status_of("p-old"), Delivery::Failed);
+        assert_eq!(status_of("p-uploading"), Delivery::Pending);
         assert_eq!(status_of("p-new"), Delivery::Pending);
         assert_eq!(status_of("s-old"), Delivery::Sent);
     }

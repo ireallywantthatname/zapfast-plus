@@ -2127,6 +2127,61 @@ mod tests {
     }
 
     #[test]
+    fn fail_stale_pending_skips_active_sticker_uploads() {
+        let (mut worker, _root, _events, _commands) = sticker_worker();
+        let (row, _) = filed_sticker(&mut worker);
+        worker
+            .sticker_uploads
+            .insert(row.id.clone(), row.chat.clone());
+
+        let mut stale = crate::archive::tests::message(CHAT, "stale-text", row.timestamp, true);
+        stale.status = Delivery::Pending;
+        worker.archive.insert_message(&stale, None).expect("insert");
+
+        worker.fail_stale_pending(row.timestamp + 100);
+
+        assert_eq!(status(&worker), Some(Delivery::Pending));
+        assert_eq!(
+            worker
+                .archive
+                .message(CHAT, "stale-text")
+                .expect("read")
+                .map(|m| m.status),
+            Some(Delivery::Failed)
+        );
+    }
+
+    #[tokio::test]
+    async fn outbound_skips_prefiled_sticker_already_failed_or_removed() {
+        let (mut worker, _root, _bot, _commands, events) = picker_worker().await;
+        let (row, message) = filed_sticker(&mut worker);
+        worker
+            .archive
+            .set_status(CHAT, &row.id, Delivery::Failed, crate::util::now())
+            .expect("fail");
+        events.try_iter().for_each(drop);
+
+        worker.outbound(CHAT.into(), row.clone(), message.encode_to_vec(), None);
+        assert!(!tried_to_send(&events));
+        assert_eq!(status(&worker), Some(Delivery::Failed));
+
+        let (mut worker, _root, _bot, _commands, events) = picker_worker().await;
+        let (row, message) = filed_sticker(&mut worker);
+        worker
+            .sticker_uploads
+            .insert(row.id.clone(), row.chat.clone());
+        worker
+            .archive
+            .delete_message(CHAT, &row.id)
+            .expect("delete");
+        events.try_iter().for_each(drop);
+
+        worker.outbound(CHAT.into(), row, message.encode_to_vec(), None);
+        assert!(!tried_to_send(&events));
+        assert_eq!(status(&worker), None);
+    }
+
+    #[test]
     fn a_chat_that_moves_to_its_number_keeps_its_lines() {
         let (mut worker, _root, _events, _commands) = sticker_worker();
         let lid: ChatId = "99@lid".into();
