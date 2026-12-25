@@ -1648,6 +1648,27 @@ impl Archive {
         Ok(false)
     }
 
+    pub fn sticker_audio_path_for_media(&self, path: &Path) -> Result<Option<PathBuf>> {
+        let mut statement = self.connection.prepare(
+            "SELECT json_extract(content, '$.audio.path') AS audio_path
+             FROM messages
+             WHERE json_extract(content, '$.kind') = 'sticker'
+               AND json_extract(content, '$.media.path') = ?1
+               AND audio_path IS NOT NULL
+             ORDER BY timestamp DESC",
+        )?;
+        let rows = statement.query_map(params![path.to_string_lossy()], |row| {
+            Ok(PathBuf::from(row.get::<_, String>(0)?))
+        })?;
+        for row in rows {
+            let candidate = row?;
+            if candidate.is_file() {
+                return Ok(Some(candidate));
+            }
+        }
+        Ok(None)
+    }
+
     /// Returns all recorded attachment paths.
     pub fn media_paths(&self) -> Result<Vec<(String, String, std::path::PathBuf)>> {
         let mut statement = self.connection.prepare(

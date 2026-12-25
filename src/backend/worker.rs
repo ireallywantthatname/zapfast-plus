@@ -14926,7 +14926,7 @@ impl Worker {
         let commands = self.commands.clone();
         let deadline = attachment_deadline(audio.file_length);
         tokio::spawn(async move {
-            let path = media_path(&dir, &chat, &format!("{id}-sticker-audio"), &mime, None);
+            let path = derived_media_path(&dir, &chat, &id, "audio", &mime);
             let result = with_attachment_deadline(deadline, async {
                 let error = match download_attachment(
                     &client,
@@ -22896,6 +22896,20 @@ mod tests {
             ] {
                 assert_ne!(derived(slot), video(&id), "{id}");
             }
+        }
+        let sticker_audio =
+            derived_media_path(dir, group, "3EB0AA", "audio", "audio/ogg; codecs=opus");
+        for id in [
+            "3EB0AA-audio",
+            "3EB0AA_audio",
+            "3EB0AA-sticker-audio",
+            "3EB0AA_sticker_audio",
+        ] {
+            assert_ne!(
+                sticker_audio,
+                media_path(dir, group, id, "audio/ogg; codecs=opus", None),
+                "{id}"
+            );
         }
         assert_ne!(derived("motion"), video("3EB0AA"));
         assert_ne!(derived("card-0"), derived("card-1"));

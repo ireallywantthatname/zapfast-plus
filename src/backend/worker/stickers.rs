@@ -491,6 +491,16 @@ impl Worker {
     /// favorites local avoids polluting mobile Favorites with silent duplicates.
     /// Returns `Some(true)` for a local-only audio favorite, `Some(false)` when
     /// synced to the phone, or `None` on error.
+    fn resolve_sticker_audio(&self, path: &Path) -> Option<PathBuf> {
+        if let Ok(Some(audio)) = self.archive.sticker_audio_path_for_media(path) {
+            return Some(audio);
+        }
+        let bytes = std::fs::read(path).ok()?;
+        let saved_dir = self.dirs.saved_sticker_dir();
+        let made_dir = self.dirs.sticker_cache_dir().join("made");
+        super::super::sticker_maker::find_audio_sidecar(path, &bytes, &saved_dir, &made_dir)
+    }
+
     pub(super) fn favorite_sticker(&mut self, path: &Path) -> Option<bool> {
         let dir = self.dirs.saved_sticker_dir();
         let hash = match super::super::sticker_store::save(&dir, path) {
@@ -503,10 +513,7 @@ impl Worker {
                 return None;
             }
         };
-        let made_dir = self.dirs.sticker_cache_dir().join("made");
-        let src_audio = std::fs::read(path).ok().and_then(|bytes| {
-            super::super::sticker_maker::find_audio_sidecar(path, &bytes, &dir, &made_dir)
-        });
+        let src_audio = self.resolve_sticker_audio(path);
         let dst_audio = dir.join(format!("{hash}.audio.ogg"));
         let has_audio = if let Some(src) = src_audio {
             if src != dst_audio {
@@ -831,12 +838,7 @@ impl Worker {
         let dir = self.dirs.saved_sticker_dir();
         match super::super::sticker_store::save(&dir, &source) {
             Ok(saved_hash) => {
-                let made_dir = self.dirs.sticker_cache_dir().join("made");
-                if let Ok(bytes) = std::fs::read(&source)
-                    && let Some(src_audio) = super::super::sticker_maker::find_audio_sidecar(
-                        &source, &bytes, &dir, &made_dir,
-                    )
-                {
+                if let Some(src_audio) = self.resolve_sticker_audio(&source) {
                     let dst_audio = dir.join(format!("{saved_hash}.audio.ogg"));
                     if src_audio != dst_audio {
                         let _ = std::fs::copy(&src_audio, &dst_audio);
@@ -1372,7 +1374,7 @@ fn prepare_sticker(source: &Path, file: &Path) -> Result<PreparedSticker, String
 fn prepare_sticker_with_sidecars(
     source: &Path,
     file: &Path,
-    sidecars: Option<(&Path, &Path, &Path)>,
+    sidecars: Option<(Option<&Path>, &Path, &Path, &Path)>,
 ) -> Result<PreparedSticker, String> {
     let bytes = std::fs::read(source).map_err(|error| error.to_string())?;
     let decoder = image::codecs::webp::WebPDecoder::new(std::io::Cursor::new(&bytes))
@@ -1386,9 +1388,13 @@ fn prepare_sticker_with_sidecars(
         let _ = std::fs::remove_file(file);
         return Err(error.to_string());
     }
-    let audio = sidecars.and_then(|(saved_dir, made_dir, audio_file)| {
-        let sidecar =
-            super::super::sticker_maker::find_audio_sidecar(source, &bytes, saved_dir, made_dir)?;
+    let audio = sidecars.and_then(|(known_audio, saved_dir, made_dir, audio_file)| {
+        let sidecar = known_audio
+            .filter(|path| path.is_file())
+            .map(Path::to_path_buf)
+            .or_else(|| {
+                super::super::sticker_maker::find_audio_sidecar(source, &bytes, saved_dir, made_dir)
+            })?;
         let audio_bytes = std::fs::read(&sidecar).ok()?;
         if audio_bytes.is_empty() {
             return None;
@@ -1414,13 +1420,18 @@ fn prepare_sticker_with_sidecars(
 async fn prepare_in_order(
     path: PathBuf,
     file: PathBuf,
+    known_audio: Option<PathBuf>,
     saved_dir: PathBuf,
     made_dir: PathBuf,
     audio_file: PathBuf,
     filed_before: Option<tokio::sync::oneshot::Receiver<()>>,
 ) -> Result<PreparedSticker, String> {
     let sticker = tokio::task::spawn_blocking(move || {
-        prepare_sticker_with_sidecars(&path, &file, Some((&saved_dir, &made_dir, &audio_file)))
+        prepare_sticker_with_sidecars(
+            &path,
+            &file,
+            Some((known_audio.as_deref(), &saved_dir, &made_dir, &audio_file)),
+        )
     })
     .await
     .unwrap_or_else(|error| Err(error.to_string()));
@@ -1451,13 +1462,18 @@ impl Worker {
         };
         let id = client.generate_message_id().into_string();
         let file = media_path(&self.dirs.media_cache_dir(), &chat, &id, "image/webp", None);
-        let audio_file = media_path(
+        let audio_file = derived_media_path(
             &self.dirs.media_cache_dir(),
             &chat,
-            &format!("{id}-sticker-audio"),
+            &id,
+            "audio",
             "audio/ogg; codecs=opus",
-            None,
         );
+        let known_audio = self
+            .archive
+            .sticker_audio_path_for_media(&path)
+            .ok()
+            .flatten();
         let saved_dir = self.dirs.saved_sticker_dir();
         let made_dir = self.dirs.sticker_cache_dir().join("made");
         let (previous, turn) = take_turn(&mut self.sticker_turns, self.privacy_generation, &chat);
@@ -1472,8 +1488,16 @@ impl Worker {
         let (filed_before, filed) = join_line(&mut self.sticker_filings, &pick.chat);
         let commands = self.commands.clone();
         tokio::spawn(async move {
-            let sticker =
-                prepare_in_order(path, file, saved_dir, made_dir, audio_file, filed_before).await;
+            let sticker = prepare_in_order(
+                path,
+                file,
+                known_audio,
+                saved_dir,
+                made_dir,
+                audio_file,
+                filed_before,
+            )
+            .await;
             let _ = commands.send(Command::StickerFiled { pick, sticker });
             drop(filed);
         });
@@ -1971,6 +1995,7 @@ mod tests {
         let b = tokio::spawn(prepare_in_order(
             source,
             worker.dirs.media_cache_dir().join("b.webp"),
+            None,
             worker.dirs.saved_sticker_dir(),
             worker.dirs.sticker_cache_dir().join("made"),
             worker.dirs.media_cache_dir().join("b-audio.ogg"),
@@ -3219,5 +3244,173 @@ mod tests {
         });
         assert_eq!(archived_hash(&copies[0]), "ab".repeat(32));
         assert_eq!(archived_hash(&copies[0]), archived_hash(&copies[1]));
+    }
+
+    #[test]
+    fn favoriting_and_resending_received_hashed_audio_sticker_preserves_audio() {
+        let (mut worker, _root, _events, _commands) = sticker_worker();
+        let mut bytes = Vec::new();
+        image::codecs::webp::WebPEncoder::new_lossless(&mut bytes)
+            .encode(&[0; 4], 1, 1, image::ExtendedColorType::Rgba8)
+            .expect("webp");
+        let audio = b"OggS-hashed-audio-sticker-payload".to_vec();
+        let cache_dir = worker.dirs.media_cache_dir();
+        std::fs::create_dir_all(&cache_dir).expect("cache dir");
+        let chat = "peer@s.whatsapp.net";
+        let id = "3EB0AUDIO1";
+        let webp_path = media_path(&cache_dir, chat, id, "image/webp", None);
+        let audio_path =
+            derived_media_path(&cache_dir, chat, id, "audio", "audio/ogg; codecs=opus");
+        std::fs::write(&webp_path, &bytes).expect("writes webp");
+        std::fs::write(&audio_path, &audio).expect("writes audio");
+
+        let mut sticker_media = media(
+            Some(&"image/webp".to_owned()),
+            Some(bytes.len() as u64),
+            Some(1),
+            Some(1),
+        );
+        sticker_media.path = Some(webp_path.clone());
+        let row = Message {
+            id: id.to_owned(),
+            chat: chat.to_owned(),
+            sender: chat.to_owned(),
+            sender_name: None,
+            from_me: false,
+            timestamp: 100,
+            content: Content::Sticker {
+                media: sticker_media,
+                animated: false,
+                audio: Some(crate::model::StickerAudio {
+                    mime: "audio/ogg; codecs=opus".to_owned(),
+                    seconds: Some(2),
+                    size: audio.len() as u64,
+                    path: Some(audio_path.clone()),
+                    state: crate::model::MediaState::Idle,
+                }),
+            },
+            status: Delivery::None,
+            delivered_at: None,
+            read_at: None,
+            quoted: None,
+            reactions: Vec::new(),
+            history_order: None,
+            edited: false,
+            mentions: Vec::new(),
+            forwarded: false,
+            thumbnail: None,
+        };
+        assert!(worker.store_message(row, None, None));
+
+        let saved_dir = worker.dirs.saved_sticker_dir();
+        let made_dir = worker.dirs.sticker_cache_dir().join("made");
+        assert!(
+            crate::backend::sticker_maker::find_audio_sidecar(
+                &webp_path, &bytes, &saved_dir, &made_dir
+            )
+            .is_none()
+        );
+
+        let known_audio = worker
+            .archive
+            .sticker_audio_path_for_media(&webp_path)
+            .expect("queries audio path");
+        assert_eq!(known_audio.as_deref(), Some(audio_path.as_path()));
+
+        let outgoing_id = "3EB0AUDIO2";
+        let out_webp = media_path(&cache_dir, chat, outgoing_id, "image/webp", None);
+        let out_audio = derived_media_path(
+            &cache_dir,
+            chat,
+            outgoing_id,
+            "audio",
+            "audio/ogg; codecs=opus",
+        );
+        let prepared = prepare_sticker_with_sidecars(
+            &webp_path,
+            &out_webp,
+            Some((known_audio.as_deref(), &saved_dir, &made_dir, &out_audio)),
+        )
+        .expect("prepares resent sticker");
+        let (prepared_audio, prepared_audio_path, _) =
+            prepared.audio.expect("preserves audio when resending");
+        assert_eq!(prepared_audio, audio);
+        assert_eq!(prepared_audio_path, out_audio);
+        assert_eq!(std::fs::read(&out_audio).ok(), Some(audio.clone()));
+
+        assert_eq!(worker.favorite_sticker(&webp_path), Some(true));
+        let hash = crate::backend::sticker_store::content_hash(&bytes);
+        let saved = saved_dir.join(format!("{hash}.webp"));
+        let saved_audio = crate::backend::sticker_maker::audio_sidecar(&saved);
+        assert_eq!(std::fs::read(&saved).ok(), Some(bytes));
+        assert_eq!(std::fs::read(&saved_audio).ok(), Some(audio));
+    }
+
+    #[test]
+    fn copy_local_favorite_preserves_hashed_chat_audio_sticker_sidecar() {
+        let (mut worker, _root, _events, _commands) = sticker_worker();
+        let bytes = sticker_bytes("received hashed audio favorite");
+        let audio = b"OggS-hashed-phone-fav".to_vec();
+        let cache_dir = worker.dirs.media_cache_dir();
+        std::fs::create_dir_all(&cache_dir).expect("cache dir");
+        let chat = "peer@s.whatsapp.net";
+        let id = "3EB0FAV1";
+        let webp_path = media_path(&cache_dir, chat, id, "image/webp", None);
+        let audio_path =
+            derived_media_path(&cache_dir, chat, id, "audio", "audio/ogg; codecs=opus");
+        std::fs::write(&webp_path, &bytes).expect("writes webp");
+        std::fs::write(&audio_path, &audio).expect("writes audio");
+
+        let sha = sha2::Sha256::digest(&bytes).to_vec();
+        let mut proto = wa::Message::default();
+        proto.sticker_message = MessageField::some({
+            let mut s = wa::message::StickerMessage::default();
+            s.file_sha256 = Some(sha);
+            s
+        });
+        let mut sticker_media = media(
+            Some(&"image/webp".to_owned()),
+            Some(bytes.len() as u64),
+            Some(1),
+            Some(1),
+        );
+        sticker_media.path = Some(webp_path.clone());
+        let row = Message {
+            id: id.to_owned(),
+            chat: chat.to_owned(),
+            sender: chat.to_owned(),
+            sender_name: None,
+            from_me: false,
+            timestamp: 200,
+            content: Content::Sticker {
+                media: sticker_media,
+                animated: false,
+                audio: Some(crate::model::StickerAudio {
+                    mime: "audio/ogg; codecs=opus".to_owned(),
+                    seconds: Some(2),
+                    size: audio.len() as u64,
+                    path: Some(audio_path),
+                    state: crate::model::MediaState::Idle,
+                }),
+            },
+            status: Delivery::None,
+            delivered_at: None,
+            read_at: None,
+            quoted: None,
+            reactions: Vec::new(),
+            history_order: None,
+            edited: false,
+            mentions: Vec::new(),
+            forwarded: false,
+            thumbnail: None,
+        };
+        assert!(worker.store_message(row, Some(proto.encode_to_vec()), None));
+
+        worker.favorite_sticker_update(&phone_favorite(&bytes, true, now_millis()));
+        let hash = crate::backend::sticker_store::content_hash(&bytes);
+        let saved = worker.dirs.saved_sticker_dir().join(format!("{hash}.webp"));
+        let saved_audio = crate::backend::sticker_maker::audio_sidecar(&saved);
+        assert_eq!(std::fs::read(&saved).ok(), Some(bytes));
+        assert_eq!(std::fs::read(&saved_audio).ok(), Some(audio));
     }
 }
