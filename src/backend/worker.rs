@@ -9481,13 +9481,19 @@ impl Worker {
                 );
             }
             for revoked in chat.revoked {
-                if self
-                    .archive
-                    .message(&id, &revoked)
-                    .ok()
-                    .flatten()
-                    .is_some_and(|old| old.content.listable())
+                let old = self.archive.message(&id, &revoked).ok().flatten();
+                if self.gb.anti_delete_messages
+                    && old
+                        .as_ref()
+                        .is_some_and(|old| !old.from_me && !matches!(old.content, Content::Revoked))
                 {
+                    self.emit(Event::MessageRevokeBlocked {
+                        chat: id.clone(),
+                        id: revoked,
+                    });
+                    continue;
+                }
+                if old.as_ref().is_some_and(|old| old.content.listable()) {
                     media_changed_in.insert(id.clone());
                 }
                 self.revoke_here(&id, &revoked);
@@ -38124,6 +38130,81 @@ mod lottie_sticker_tests {
             )
         });
         assert!(saw_error);
+    }
+
+    #[test]
+    fn history_sync_revokes_respect_anti_delete_messages_and_cached_media() {
+        let chat = "5511999999999@s.whatsapp.net";
+        let make_history = |revoked: Vec<String>| ParsedHistory {
+            chats: vec![ParsedChat {
+                diagnostics: HistoryDiagnostics::default(),
+                id: chat.into(),
+                name: Some("Peer".into()),
+                unread: None,
+                marked_unread: None,
+                archived: None,
+                pinned_at: None,
+                muted_until: None,
+                locked: None,
+                ephemeral_expiration: None,
+                ephemeral_setting_timestamp: None,
+                last_activity: 1_700_000_000,
+                pn_jid: None,
+                lid_jid: None,
+                more_on_phone: None,
+                messages: Vec::new(),
+                revoked,
+                poll_updates: Vec::new(),
+                reactions: Vec::new(),
+                clips: Vec::new(),
+                pins: Vec::new(),
+            }],
+            push_names: Vec::new(),
+            lids: Vec::new(),
+            stickers: Vec::new(),
+        };
+
+        let (mut worker, events, _commands, _runtime) = super::receipt_tests::worker();
+        worker.gb.anti_delete_messages = true;
+        let cache = worker.dirs.media_cache_dir();
+        std::fs::create_dir_all(&cache).unwrap();
+        let kept_file = cache.join("kept-photo.jpg");
+        std::fs::write(&kept_file, b"image-bytes").unwrap();
+        let mut msg = crate::archive::tests::message(chat, "peer-img", 1_700_000_000, false);
+        msg.content = Content::Image {
+            caption: Some("keep me".into()),
+            media: crate::model::Media {
+                mime: "image/jpeg".into(),
+                size: 11,
+                width: None,
+                height: None,
+                path: Some(kept_file.clone()),
+                state: crate::model::MediaState::Idle,
+                view_once: false,
+                album: None,
+            },
+            motion: None,
+        };
+        worker.archive.ensure_chat(chat, "Peer").unwrap();
+        worker.archive.insert_message(&msg, None).unwrap();
+        events.try_iter().for_each(drop);
+
+        worker.apply_history(make_history(vec!["peer-img".into()]), false);
+
+        let after_protected = worker.archive.message(chat, "peer-img").unwrap().unwrap();
+        assert!(matches!(after_protected.content, Content::Image { .. }));
+        assert!(kept_file.exists());
+        assert!(events.try_iter().any(|event| matches!(
+            event,
+            Event::MessageRevokeBlocked { chat: c, id } if c == chat && id == "peer-img"
+        )));
+
+        worker.gb.anti_delete_messages = false;
+        worker.apply_history(make_history(vec!["peer-img".into()]), false);
+
+        let after_revoked = worker.archive.message(chat, "peer-img").unwrap().unwrap();
+        assert_eq!(after_revoked.content, Content::Revoked);
+        assert!(!kept_file.exists());
     }
 }
 
