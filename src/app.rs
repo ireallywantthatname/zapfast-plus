@@ -2472,6 +2472,7 @@ impl App {
         self.voice_chat = None;
         self.voice_clip_chat = None;
         self.voice_wanted = None;
+        self.sticker_audio_wanted = None;
         self.recording = None;
         self.camera = None;
         self.image_preview = None;
@@ -8395,6 +8396,7 @@ impl App {
             // A run of voice messages belongs to the chat it started in.
             self.voice_chat = None;
             self.voice_wanted = None;
+            self.sticker_audio_wanted = None;
             // So does a replied message still loading.
             self.pending_follow = None;
             // A page request belongs to the chat it was pressed in.
@@ -12362,6 +12364,7 @@ impl App {
             Action::PlayVideoWhenDownloaded(message) => {
                 self.voice_chat = None;
                 self.voice_wanted = None;
+                self.cancel_sticker_sound();
                 self.video_wanted = self.open_chat.clone().map(|chat| (chat, message));
             }
             Action::OpenImageWhenDownloaded { chat, message } => {
@@ -12467,6 +12470,7 @@ impl App {
                         self.recording_failed("The microphone stopped delivering audio");
                     } else {
                         recorder.resume();
+                        self.cancel_sticker_sound();
                     }
                 }
             }
@@ -14933,6 +14937,7 @@ impl App {
         self.video.stop();
         self.voice_chat = None;
         self.voice_wanted = None;
+        self.cancel_sticker_sound();
         self.video_wanted = None;
         // A replied message is never found over the lock screen.
         self.pending_follow = None;
@@ -15282,6 +15287,7 @@ impl App {
             self.hold_recording_playback();
             self.voice_chat = None;
             self.voice_wanted = None;
+            self.cancel_sticker_sound();
             // A chat video still downloading would start once it lands and
             // take the screen's one player from the status.
             self.video_wanted = None;
@@ -15424,6 +15430,7 @@ impl App {
                 self.player.stop();
                 self.voice_chat = None;
                 self.voice_wanted = None;
+                self.cancel_sticker_sound();
                 self.gb.active_strict_view_once = Some((chat.clone(), message.clone()));
                 self.open_standalone_viewer(
                     PreviewState::new_clip(path.clone(), chat.clone(), message.clone()),
@@ -30873,8 +30880,10 @@ mod tests {
         let chat = "1@s.whatsapp.net";
         for action in [Action::PlayRecording, Action::SeekRecording(0.5)] {
             let mut app = app_fetching_a_sticker_sound(chat, &ctx);
+            assert!(app.sticker_audio_wanted.is_some());
             app.recording = Some(Recorder::paused_rehearsal());
             app.apply(action, &ctx);
+            assert_eq!(app.sticker_audio_wanted, None);
             app.apply_backend_event(
                 Event::StickerAudio {
                     chat: chat.into(),
@@ -30888,6 +30897,40 @@ mod tests {
                 Action::PlayVoice { .. } | Action::PlayStickerAudio { .. }
             )));
         }
+    }
+
+    #[test]
+    fn recording_and_account_ui_clear_sticker_audio_wanted() {
+        let ctx = egui::Context::default();
+        let chat = "1@s.whatsapp.net";
+
+        let mut app = app_fetching_a_sticker_sound(chat, &ctx);
+        assert!(app.sticker_audio_wanted.is_some());
+        app.apply(Action::StartRecording, &ctx);
+        assert_eq!(app.sticker_audio_wanted, None);
+
+        let mut app = app_fetching_a_sticker_sound(chat, &ctx);
+        app.recording = Some(Recorder::paused_rehearsal());
+        assert!(app.sticker_audio_wanted.is_some());
+        app.apply(Action::ResumeRecording, &ctx);
+        assert_eq!(app.sticker_audio_wanted, None);
+
+        let mut app = app_fetching_a_sticker_sound(chat, &ctx);
+        assert!(app.sticker_audio_wanted.is_some());
+        app.clear_account_ui();
+        assert_eq!(app.sticker_audio_wanted, None);
+        app.apply_backend_event(
+            Event::StickerAudio {
+                chat: chat.into(),
+                message: "sticker".into(),
+                result: Ok("/sound.ogg".into()),
+            },
+            true,
+        );
+        assert!(!app.actions.iter().any(|action| matches!(
+            action,
+            Action::PlayVoice { .. } | Action::PlayStickerAudio { .. }
+        )));
     }
 
     #[test]
