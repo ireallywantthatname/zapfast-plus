@@ -13653,16 +13653,23 @@ impl Worker {
             }));
             return;
         }
-        let Some(client) = self.connected_client() else {
-            self.emit(Event::Error(
-                crate::i18n::gettext(self.locale, "Not connected to WhatsApp").into_owned(),
-            ));
-            return;
-        };
         let Ok(Some(source)) = self.archive.message(&from_chat, &message_id) else {
             self.emit(Event::Error(
                 crate::i18n::gettext(self.locale, "This message is not stored on this computer")
                     .into_owned(),
+            ));
+            return;
+        };
+        let canonical_from = self.canonical_str(&from_chat);
+        if self.gb.strict_view_once_for(&canonical_from) && source.content.is_view_once_media() {
+            self.emit(Event::Error(
+                crate::i18n::gettext(self.locale, "This message cannot be forwarded").into_owned(),
+            ));
+            return;
+        }
+        let Some(client) = self.connected_client() else {
+            self.emit(Event::Error(
+                crate::i18n::gettext(self.locale, "Not connected to WhatsApp").into_owned(),
             ));
             return;
         };
@@ -13720,7 +13727,7 @@ impl Worker {
         tokio::spawn(async move {
             let encoded = async {
                 let source_bytes = if let Some(path) = cached_path {
-                    tokio::fs::read(&path)
+                    read_cached_audio_bytes(path)
                         .await
                         .map_err(|error| format!("Could not read audio file: {error}"))?
                 } else if let Some(audio) = audio_proto {
@@ -14007,6 +14014,7 @@ impl Worker {
             ));
             return None;
         };
+        let canonical_from = self.canonical_str(from_chat);
         if matches!(
             source.content,
             Content::Revoked
@@ -14016,6 +14024,8 @@ impl Worker {
                 | Content::Interactive { .. }
                 | Content::DisappearingTimer { .. }
         ) || source.unsent_media()
+            || (self.gb.strict_view_once_for(&canonical_from)
+                && source.content.is_view_once_media())
         {
             self.emit(Event::Error(
                 crate::i18n::gettext(self.locale, "This message cannot be forwarded").into_owned(),
@@ -19476,6 +19486,16 @@ impl PreparedAttachment {
 
 /// Decodes arbitrary audio bytes (OGG/Opus, MP3, M4A, AAC, WAV, AMR, etc.) to
 /// mono 48 kHz PCM for voice-note re-encoding.
+async fn read_cached_audio_bytes(path: PathBuf) -> std::io::Result<Vec<u8>> {
+    if crate::archive::once::protected(&path) {
+        tokio::task::spawn_blocking(move || crate::archive::once::read(&path))
+            .await
+            .map_err(std::io::Error::other)?
+    } else {
+        tokio::fs::read(&path).await
+    }
+}
+
 fn decode_audio_bytes_to_mono_48k(bytes: &[u8]) -> Result<Vec<f32>, String> {
     if let Ok(samples) = crate::voice::decode(bytes)
         && !samples.is_empty()
@@ -26713,6 +26733,134 @@ mod tests {
         assert!(!file2.exists());
         let consumed2 = worker.archive.message(chat, "strict-2").unwrap().unwrap();
         assert!(consumed2.content.is_opened_view_once());
+    }
+
+    #[tokio::test]
+    async fn strict_view_once_rejects_forwarding_and_audio_forward_decrypts_protected_files() {
+        let (mut worker, events, _commands, _wa) = receipt_tests::worker();
+        let cfg = crate::gb::GbWorkerConfig {
+            view_once_mode: Some(crate::gb::ViewOnceMode::StrictOnce),
+            ..Default::default()
+        };
+        worker.handle_command(Command::SetGbConfig(cfg)).await;
+
+        let from_chat = "301@s.whatsapp.net".to_owned();
+        let to_chat = "302@s.whatsapp.net".to_owned();
+        worker.archive.ensure_chat(&from_chat, "From").unwrap();
+        worker.archive.ensure_chat(&to_chat, "To").unwrap();
+
+        let cache_dir = worker.dirs.media_cache_dir();
+        std::fs::create_dir_all(&cache_dir).unwrap();
+        let _key = crate::archive::once::test_key_guard(&cache_dir, [11; 32]);
+        let sealed_audio = cache_dir.join(".zf-once-vo-audio.ogg");
+        let audio_payload = b"OggS-view-once-voice-note";
+        crate::archive::once::store(&sealed_audio, audio_payload).unwrap();
+
+        let vo_photo = Message {
+            id: "vo-img".into(),
+            chat: from_chat.clone(),
+            sender: from_chat.clone(),
+            sender_name: None,
+            from_me: false,
+            timestamp: 10,
+            content: Content::Image {
+                caption: None,
+                motion: None,
+                media: Media {
+                    view_once: true,
+                    mime: "image/jpeg".into(),
+                    size: 10,
+                    width: Some(10),
+                    height: Some(10),
+                    album: None,
+                    path: None,
+                    state: crate::model::MediaState::Idle,
+                },
+            },
+            status: Delivery::None,
+            delivered_at: None,
+            read_at: None,
+            quoted: None,
+            reactions: Vec::new(),
+            history_order: None,
+            edited: false,
+            mentions: Vec::new(),
+            forwarded: false,
+            thumbnail: None,
+        };
+        let vo_audio = Message {
+            id: "vo-aud".into(),
+            chat: from_chat.clone(),
+            sender: from_chat.clone(),
+            sender_name: None,
+            from_me: false,
+            timestamp: 11,
+            content: Content::Audio {
+                media: Media {
+                    view_once: true,
+                    mime: "audio/ogg; codecs=opus".into(),
+                    size: audio_payload.len() as u64,
+                    width: None,
+                    height: None,
+                    album: None,
+                    path: Some(sealed_audio.clone()),
+                    state: crate::model::MediaState::Idle,
+                },
+                voice_note: true,
+                seconds: Some(3),
+                waveform: Vec::new(),
+            },
+            status: Delivery::None,
+            delivered_at: None,
+            read_at: None,
+            quoted: None,
+            reactions: Vec::new(),
+            history_order: None,
+            edited: false,
+            mentions: Vec::new(),
+            forwarded: false,
+            thumbnail: None,
+        };
+        let raw_msg = wa::Message::default().encode_to_vec();
+        worker
+            .archive
+            .insert_message(&vo_photo, Some(&raw_msg))
+            .unwrap();
+        worker
+            .archive
+            .insert_message(&vo_audio, Some(&raw_msg))
+            .unwrap();
+
+        assert!(
+            worker
+                .forward_job(&from_chat, "vo-img", &to_chat, false)
+                .is_none()
+        );
+        let errs: Vec<_> = events
+            .try_iter()
+            .filter_map(|e| match e {
+                Event::Error(msg) => Some(msg),
+                _ => None,
+            })
+            .collect();
+        assert!(errs.iter().any(|m| m.contains("cannot be forwarded")));
+
+        worker.forward_audio_as_voice_to_chats(
+            from_chat.clone(),
+            "vo-aud".into(),
+            vec![to_chat.clone()],
+        );
+        let errs: Vec<_> = events
+            .try_iter()
+            .filter_map(|e| match e {
+                Event::Error(msg) => Some(msg),
+                _ => None,
+            })
+            .collect();
+        assert!(errs.iter().any(|m| m.contains("cannot be forwarded")));
+
+        let decrypted = read_cached_audio_bytes(sealed_audio).await.unwrap();
+        assert_eq!(decrypted, audio_payload);
     }
 
     #[tokio::test]

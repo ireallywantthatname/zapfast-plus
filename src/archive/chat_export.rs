@@ -36,6 +36,7 @@ impl Archive {
         chat: &str,
         target: &Path,
         include_media: bool,
+        strict_view_once: bool,
         cancelled: &AtomicBool,
         progress: impl Fn(Counts),
     ) -> Result<Counts> {
@@ -123,38 +124,67 @@ impl Archive {
                     readable(&content),
                     if edited { " [edited]" } else { "" }
                 )?;
+                let view_once = content.is_view_once_media();
                 for (path, name) in attachments(&content) {
+                    if strict_view_once && view_once {
+                        writeln!(transcript, "  attachment (attachment omitted)")?;
+                        continue;
+                    }
+                    let display_name = strip_once_prefix(&name);
                     if let Some(zip) = zip.as_mut() {
                         let Some(path) = path else {
                             counts.missing += 1;
-                            writeln!(transcript, "  {name} (attachment unavailable)")?;
+                            writeln!(transcript, "  {display_name} (attachment unavailable)")?;
                             continue;
                         };
-                        let mut source = match std::fs::File::open(&path) {
-                            Ok(file) => file,
+                        let source = (|| -> std::io::Result<AttachmentSource> {
+                            let metadata = std::fs::metadata(&path)?;
+                            if !metadata.is_file() {
+                                return Ok(AttachmentSource::NotRegular);
+                            }
+                            if super::once::protected(&path) {
+                                super::once::read(&path)
+                                    .map(std::io::Cursor::new)
+                                    .map(AttachmentSource::Bytes)
+                            } else {
+                                std::fs::File::open(&path).map(AttachmentSource::File)
+                            }
+                        })();
+                        let mut source = match source {
+                            Ok(AttachmentSource::NotRegular) => {
+                                bail!("An attachment is not a regular file");
+                            }
+                            Ok(source) => source,
                             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
                                 counts.missing += 1;
-                                writeln!(transcript, "  {name} (attachment unavailable)")?;
+                                writeln!(transcript, "  {display_name} (attachment unavailable)")?;
                                 continue;
                             }
-                            Err(error) => return Err(error).context("An attachment could not be read; try exporting without attachments"),
+                            Err(error) => {
+                                return Err(error).context(
+                                    "An attachment could not be read; try exporting without attachments",
+                                );
+                            }
                         };
-                        ensure!(
-                            source.metadata()?.is_file(),
-                            "An attachment is not a regular file"
-                        );
-                        let entry = format!("media/{:06}-{}", counts.files + 1, safe_name(&name));
+                        let entry =
+                            format!("media/{:06}-{}", counts.files + 1, safe_name(display_name));
                         zip.start_file(
                             &entry,
                             SimpleFileOptions::default()
                                 .large_file(true)
                                 .compression_method(zip::CompressionMethod::Stored),
                         )?;
-                        copy_cancelled(&mut source, zip, cancelled)?;
+                        match &mut source {
+                            AttachmentSource::File(file) => copy_cancelled(file, zip, cancelled)?,
+                            AttachmentSource::Bytes(cursor) => {
+                                copy_cancelled(cursor, zip, cancelled)?
+                            }
+                            AttachmentSource::NotRegular => unreachable!(),
+                        }
                         writeln!(transcript, "  {entry} (file attached)")?;
                         counts.files += 1;
                     } else {
-                        writeln!(transcript, "  {name} (attachment omitted)")?;
+                        writeln!(transcript, "  {display_name} (attachment omitted)")?;
                     }
                 }
                 counts.messages += 1;
@@ -217,6 +247,16 @@ fn one_line(text: &str) -> String {
 
 /// Builds a bounded filename component without separators, control characters or dot-only names.
 /// The caller adds a numeric prefix to keep ZIP entries unique.
+enum AttachmentSource {
+    File(std::fs::File),
+    Bytes(std::io::Cursor<Vec<u8>>),
+    NotRegular,
+}
+
+fn strip_once_prefix(name: &str) -> &str {
+    name.strip_prefix(".zf-once-").unwrap_or(name)
+}
+
 fn safe_name(name: &str) -> String {
     let name: String = name
         .chars()
@@ -455,7 +495,7 @@ mod tests {
         let directory = tempfile::tempdir().unwrap();
         let target = directory.path().join("chat.txt");
         let counts = archive
-            .export_chat(CHAT, &target, false, &AtomicBool::new(false), |_| {})
+            .export_chat(CHAT, &target, false, false, &AtomicBool::new(false), |_| {})
             .unwrap();
         assert_eq!(counts.messages, 270);
         let text = std::fs::read_to_string(target).unwrap();
@@ -496,7 +536,7 @@ mod tests {
             .unwrap();
         let target = directory.path().join("chat.zip");
         let counts = archive
-            .export_chat(CHAT, &target, true, &AtomicBool::new(false), |_| {})
+            .export_chat(CHAT, &target, true, false, &AtomicBool::new(false), |_| {})
             .unwrap();
         assert_eq!(
             counts,
@@ -547,7 +587,7 @@ mod tests {
         let cancelled = AtomicBool::new(false);
         assert!(
             archive
-                .export_chat(CHAT, &target, true, &cancelled, |_| cancelled
+                .export_chat(CHAT, &target, true, false, &cancelled, |_| cancelled
                     .store(true, Ordering::Release))
                 .is_err()
         );
@@ -567,7 +607,7 @@ mod tests {
         let target = directory.path().join("chat.txt");
         assert!(
             archive
-                .export_chat(CHAT, &target, false, &AtomicBool::new(false), |_| {})
+                .export_chat(CHAT, &target, false, false, &AtomicBool::new(false), |_| {})
                 .is_err()
         );
         assert!(!target.exists());
@@ -587,7 +627,7 @@ mod tests {
             .unwrap();
         assert!(
             archive
-                .export_chat(CHAT, &target, false, &AtomicBool::new(false), |_| {})
+                .export_chat(CHAT, &target, false, false, &AtomicBool::new(false), |_| {})
                 .is_err()
         );
         assert!(!target.exists());
@@ -609,5 +649,115 @@ mod tests {
         assert!(super::super::encryption::read_only(&absent, &key).is_err());
         assert!(!absent.exists());
         assert!(archive.chat(CHAT).unwrap().is_some());
+    }
+
+    #[test]
+    fn strict_view_once_omits_attachment_and_preserved_view_once_decrypts_cleanly() {
+        let archive = fixture();
+        let directory = tempfile::tempdir().unwrap();
+        let _key = crate::archive::once::test_key_guard(directory.path(), [9; 32]);
+        let payload = b"decrypted view once photo payload";
+        let sealed_path = directory.path().join(".zf-once-abc123-photo.jpg");
+        crate::archive::once::store(&sealed_path, payload).unwrap();
+        let raw_on_disk = std::fs::read(&sealed_path).unwrap();
+        assert!(!raw_on_disk.windows(payload.len()).any(|w| w == payload));
+
+        let mut row = message(CHAT, "vo-1", 100, false);
+        row.content = Content::Image {
+            media: Media {
+                view_once: true,
+                mime: "image/jpeg".into(),
+                size: payload.len() as u64,
+                width: Some(10),
+                height: Some(10),
+                album: None,
+                path: Some(sealed_path.clone()),
+                state: MediaState::Idle,
+            },
+            caption: None,
+            motion: None,
+        };
+        archive.insert_message(&row, None).unwrap();
+
+        let strict_target = directory.path().join("strict.zip");
+        let strict_counts = archive
+            .export_chat(
+                CHAT,
+                &strict_target,
+                true,
+                true,
+                &AtomicBool::new(false),
+                |_| {},
+            )
+            .unwrap();
+        assert_eq!(
+            strict_counts,
+            Counts {
+                messages: 1,
+                files: 0,
+                missing: 0
+            }
+        );
+        let mut strict_zip =
+            zip::ZipArchive::new(std::fs::File::open(&strict_target).unwrap()).unwrap();
+        assert_eq!(strict_zip.len(), 1);
+        let mut strict_text = String::new();
+        strict_zip
+            .by_name("_chat.txt")
+            .unwrap()
+            .read_to_string(&mut strict_text)
+            .unwrap();
+        assert!(strict_text.contains("attachment omitted"));
+        assert!(!strict_text.contains(".zf-once-"));
+
+        let preserved_target = directory.path().join("preserved.zip");
+        let preserved_counts = archive
+            .export_chat(
+                CHAT,
+                &preserved_target,
+                true,
+                false,
+                &AtomicBool::new(false),
+                |_| {},
+            )
+            .unwrap();
+        assert_eq!(
+            preserved_counts,
+            Counts {
+                messages: 1,
+                files: 1,
+                missing: 0
+            }
+        );
+        let mut preserved_zip =
+            zip::ZipArchive::new(std::fs::File::open(&preserved_target).unwrap()).unwrap();
+        assert_eq!(preserved_zip.len(), 2);
+        let mut entry_name = None;
+        for idx in 0..preserved_zip.len() {
+            let file = preserved_zip.by_index(idx).unwrap();
+            let name = file.name().unwrap().into_owned();
+            assert!(!name.contains(".zf-once-"));
+            if name.starts_with("media/") {
+                entry_name = Some(name);
+            }
+        }
+        let entry_name = entry_name.expect("media entry");
+        assert!(entry_name.ends_with("abc123-photo.jpg"));
+        let mut exported_bytes = Vec::new();
+        preserved_zip
+            .by_name(&entry_name)
+            .unwrap()
+            .read_to_end(&mut exported_bytes)
+            .unwrap();
+        assert_eq!(exported_bytes, payload);
+
+        let mut preserved_text = String::new();
+        preserved_zip
+            .by_name("_chat.txt")
+            .unwrap()
+            .read_to_string(&mut preserved_text)
+            .unwrap();
+        assert!(!preserved_text.contains(".zf-once-"));
+        assert!(preserved_text.contains(&entry_name));
     }
 }

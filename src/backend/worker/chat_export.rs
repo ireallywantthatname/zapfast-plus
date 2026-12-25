@@ -214,6 +214,7 @@ impl Worker {
         let roots = [self.dirs.state.clone(), self.dirs.cache.clone()];
         let commands = self.commands.clone();
         let chat = job.chat.clone();
+        let strict_view_once = self.gb.strict_view_once_for(&chat);
         let cancelled = job.cancelled.clone();
         let locale = self.locale;
         job.task = Some(tokio::task::spawn_blocking(move || {
@@ -238,9 +239,16 @@ impl Worker {
                 crate::archive::chat_export::check_cancelled(&cancelled)?;
                 let reader = Archive::export_reader(&archive)?;
                 crate::archive::chat_export::check_cancelled(&cancelled)?;
-                reader.export_chat(&chat, &target, include_media, &cancelled, |counts| {
-                    let _ = commands.send(Command::ChatExportProgress { request, counts });
-                })
+                reader.export_chat(
+                    &chat,
+                    &target,
+                    include_media,
+                    strict_view_once,
+                    &cancelled,
+                    |counts| {
+                        let _ = commands.send(Command::ChatExportProgress { request, counts });
+                    },
+                )
             })();
             let result = if cancelled.load(Ordering::Acquire) {
                 Ok(None)
