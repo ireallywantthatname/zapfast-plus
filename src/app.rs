@@ -11476,24 +11476,42 @@ impl App {
                 }
             }
             Action::GbMarkStatusViewed(status_id) => {
+                let mut updated_status = None;
+                let mut already_viewed_in_statuses = true;
+                if let Some(status) = self.statuses.iter_mut().find(|s| s.id == status_id) {
+                    already_viewed_in_statuses = status.viewed;
+                    status.viewed = true;
+                    updated_status = Some((status.id.clone(), status.sender.clone()));
+                }
                 if let Some(entry) = self.gb.statuses.iter_mut().find(|s| s.id == status_id) {
                     let first_view = !entry.viewed;
                     entry.viewed = true;
                     let sender = entry.sender.clone();
                     let id = entry.id.clone();
                     self.save_gb_statuses();
-                    let cfg = self.settings.gb.worker_config();
-                    let receipts = self.account().settings.send_read_receipts;
-                    if first_view
-                        && !cfg.hide_status_view_for(&sender)
-                        && !cfg.hide_second_tick_for(&sender)
-                    {
+                    if first_view || !already_viewed_in_statuses {
+                        let cfg = self.settings.gb.worker_config();
+                        let receipts = self.account().settings.send_read_receipts
+                            && !cfg.hide_status_view_for(&sender)
+                            && !cfg.hide_second_tick_for(&sender);
                         self.backend.send(Command::MarkStatusViewed {
                             id,
                             sender,
                             receipts,
                         });
                     }
+                } else if let Some((id, sender)) = updated_status
+                    && !already_viewed_in_statuses
+                {
+                    let cfg = self.settings.gb.worker_config();
+                    let receipts = self.account().settings.send_read_receipts
+                        && !cfg.hide_status_view_for(&sender)
+                        && !cfg.hide_second_tick_for(&sender);
+                    self.backend.send(Command::MarkStatusViewed {
+                        id,
+                        sender,
+                        receipts,
+                    });
                 }
             }
             Action::GbReplyStatus {
@@ -35223,16 +35241,24 @@ mod tests {
                 .unwrap()
                 .viewed
         );
-        assert!(
-            commands.try_recv().is_err(),
-            "hide_second_tick must suppress Command::MarkStatusViewed"
-        );
+        assert!(matches!(
+            commands.try_recv().unwrap(),
+            Command::MarkStatusViewed {
+                id,
+                receipts: false,
+                ..
+            } if id == "st-hidden"
+        ));
 
         app.settings.gb.hide_second_tick = false;
         app.apply(Action::GbMarkStatusViewed("st-visible".into()), &ctx);
         assert!(matches!(
             commands.try_recv().unwrap(),
-            Command::MarkStatusViewed { id, .. } if id == "st-visible"
+            Command::MarkStatusViewed {
+                id,
+                receipts: true,
+                ..
+            } if id == "st-visible"
         ));
     }
 
@@ -35284,6 +35310,94 @@ mod tests {
             },
         );
         app.apply(Action::GbMarkStatusViewed("st-b".into()), &ctx);
+        assert!(matches!(
+            commands.try_recv().unwrap(),
+            Command::MarkStatusViewed {
+                id,
+                sender,
+                receipts: false,
+            } if id == "st-b" && sender == peer_b
+        ));
+    }
+
+    #[test]
+    fn gb_mark_status_viewed_syncs_statuses_and_archive_under_privacy_toggles() {
+        let mut app = app();
+        let (backend, mut commands) = Backend::recording();
+        app.backend = backend;
+        let ctx = egui::Context::default();
+        let now = crate::util::now();
+        let sender = "5511999990015@s.whatsapp.net";
+        app.account_mut().settings.send_read_receipts = true;
+        app.settings.gb.anonymous_status_view = true;
+        app.settings.gb.ghost_mode = true;
+
+        app.statuses.push(crate::model::StatusUpdate {
+            id: "st-priv".into(),
+            sender: sender.into(),
+            sender_name: Some("Ana".into()),
+            timestamp: now,
+            from_me: false,
+            content: Content::Text {
+                text: "Hello".into(),
+                preview: None,
+            },
+            background: None,
+            viewed: false,
+            download_failed: false,
+        });
+        app.gb.upsert_status(crate::gb::StatusEntry {
+            id: "st-priv".into(),
+            sender: sender.into(),
+            sender_name: Some("Ana".into()),
+            timestamp: now,
+            kind: crate::gb::StatusKind::Text,
+            text: Some("Hello".into()),
+            media_path: None,
+            mime: None,
+            deleted_by_sender: false,
+            viewed: false,
+            viewers: Vec::new(),
+        });
+
+        assert!(
+            app.statuses
+                .iter()
+                .any(|s| s.is_live(now) && !s.viewed && !s.from_me)
+        );
+
+        app.apply(Action::GbMarkStatusViewed("st-priv".into()), &ctx);
+
+        assert!(
+            app.statuses
+                .iter()
+                .find(|s| s.id == "st-priv")
+                .unwrap()
+                .viewed
+        );
+        assert!(
+            app.gb
+                .statuses
+                .iter()
+                .find(|s| s.id == "st-priv")
+                .unwrap()
+                .viewed
+        );
+        assert!(
+            !app.statuses
+                .iter()
+                .any(|s| s.is_live(now) && !s.viewed && !s.from_me)
+        );
+        assert!(matches!(
+            commands.try_recv().unwrap(),
+            Command::MarkStatusViewed {
+                id,
+                sender: s,
+                receipts: false,
+            } if id == "st-priv" && s == sender
+        ));
+
+        app.apply(Action::GbMarkStatusViewed("st-priv".into()), &ctx);
         assert!(commands.try_recv().is_err());
     }
 
