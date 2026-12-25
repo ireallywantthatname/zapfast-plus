@@ -10603,6 +10603,11 @@ impl App {
                 message,
                 path,
             } => {
+                if self.is_strict_view_once_message(&chat, &message)
+                    || self.is_strict_view_once_path(&path)
+                {
+                    return;
+                }
                 self.backend.send(Command::ShowFileInFolder {
                     chat,
                     message,
@@ -10703,6 +10708,9 @@ impl App {
                 self.backend.send(Command::PrepareClipboardImage(path));
             }
             Action::CopyFile(path) => {
+                if self.is_strict_view_once_path(&path) {
+                    return;
+                }
                 self.handle_clipboard_file(&path, write_clipboard_file);
             }
             Action::DismissToast(index) => {
@@ -28496,6 +28504,129 @@ mod tests {
             .message("strict-photo")
             .unwrap();
         assert!(row.content.is_opened_view_once());
+    }
+
+    #[test]
+    fn strict_view_once_blocks_show_in_folder_and_copy_file_while_allowing_normal_media() {
+        let mut app = app();
+        let (backend, mut commands) = Backend::recording();
+        app.backend = backend;
+        let chat = "fixture@s.whatsapp.net";
+        app.open_chat = Some(chat.into());
+        app.settings
+            .gb
+            .set_view_once_mode(crate::gb::ViewOnceMode::StrictOnce);
+
+        let dir = tempfile::tempdir().unwrap();
+        let strict_video_path = dir.path().join(".zf-once-video.mp4");
+        let normal_video_path = dir.path().join("normal-video.mp4");
+        let missing_normal_path = dir.path().join("missing-normal-video.mp4");
+        std::fs::write(&strict_video_path, b"mp4").unwrap();
+        std::fs::write(&normal_video_path, b"mp4").unwrap();
+
+        let mut strict_video = message(chat, "strict-video", 1);
+        strict_video.from_me = false;
+        strict_video.content = Content::Video {
+            caption: None,
+            gif: false,
+            note: false,
+            seconds: Some(4),
+            media: Media {
+                view_once: true,
+                mime: "video/mp4".into(),
+                size: 3,
+                width: Some(320),
+                height: Some(240),
+                album: None,
+                path: Some(strict_video_path.clone()),
+                state: MediaState::Idle,
+            },
+        };
+        let mut normal_video = message(chat, "normal-video", 2);
+        normal_video.from_me = false;
+        normal_video.content = Content::Video {
+            caption: None,
+            gif: false,
+            note: false,
+            seconds: Some(4),
+            media: Media {
+                view_once: false,
+                mime: "video/mp4".into(),
+                size: 3,
+                width: Some(320),
+                height: Some(240),
+                album: None,
+                path: Some(normal_video_path.clone()),
+                state: MediaState::Idle,
+            },
+        };
+        app.conversations
+            .entry(chat.into())
+            .or_default()
+            .merge(vec![strict_video, normal_video], false);
+
+        let ctx = egui::Context::default();
+        app.apply(
+            Action::ShowFileInFolder {
+                chat: chat.into(),
+                message: "strict-video".into(),
+                path: strict_video_path.clone(),
+            },
+            &ctx,
+        );
+        app.apply(
+            Action::ShowFileInFolder {
+                chat: chat.into(),
+                message: "strict-video".into(),
+                path: normal_video_path.clone(),
+            },
+            &ctx,
+        );
+        app.apply(
+            Action::ShowFileInFolder {
+                chat: chat.into(),
+                message: "normal-video".into(),
+                path: strict_video_path.clone(),
+            },
+            &ctx,
+        );
+        assert!(commands.try_recv().is_err());
+
+        app.apply(
+            Action::ShowFileInFolder {
+                chat: chat.into(),
+                message: "normal-video".into(),
+                path: normal_video_path.clone(),
+            },
+            &ctx,
+        );
+        assert!(matches!(
+            commands.try_recv(),
+            Ok(Command::ShowFileInFolder {
+                chat: ref c,
+                message: ref m,
+                path: ref p,
+            }) if c == chat && m == "normal-video" && p == &normal_video_path
+        ));
+
+        app.toasts.clear();
+        app.apply(Action::CopyFile(strict_video_path.clone()), &ctx);
+        assert!(app.toasts.is_empty());
+        assert!(commands.try_recv().is_err());
+
+        app.apply(Action::CopyFile(missing_normal_path), &ctx);
+        assert_eq!(app.toasts.len(), 1);
+        assert_eq!(app.toasts[0].kind, ToastKind::Error);
+
+        app.toasts.clear();
+        let mut copied = None;
+        app.handle_clipboard_file(&normal_video_path, |p| {
+            copied = Some(p.to_path_buf());
+            Ok(())
+        });
+        assert_eq!(copied.as_deref(), Some(normal_video_path.as_path()));
+        assert_eq!(app.toasts.len(), 1);
+        assert_eq!(app.toasts[0].kind, ToastKind::Info);
     }
 
     /// Checks that carousel download results update only the requested card.
