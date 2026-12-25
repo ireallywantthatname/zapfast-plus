@@ -113,7 +113,7 @@ impl Destination {
         match self {
             Self::Chats => chats && !app.show_archived && !app.locked_folder_open(),
             Self::Calls => app.page == Page::Calls,
-            Self::Updates => app.page == Page::Updates,
+            Self::Updates => matches!(app.page, Page::Updates | Page::Status),
             Self::Communities => app.page == Page::Communities,
             Self::AllUnread => every,
             Self::Starred => app.page == Page::Chats && app.show_starred && !every,
@@ -482,9 +482,13 @@ fn show_list_button(app: &mut App, ui: &mut egui::Ui, palette: &Palette) {
     );
 }
 
-/// One destination: its icon on a rounded plate, lit as the selected chat
-/// row is while the window shows it, with its name and shortcut in the
-/// tooltip, in a cell `height` points tall.
+fn has_unseen_updates(app: &App) -> bool {
+    let now = crate::util::now();
+    app.statuses
+        .iter()
+        .any(|status| status.is_live(now) && !status.viewed && !status.from_me)
+}
+
 fn destination_button(
     app: &mut App,
     ui: &mut egui::Ui,
@@ -597,8 +601,7 @@ fn destination_button(
             widgets::highlight_card(ui, palette, plate, palette.surface_hover);
         }
         let tint = if (lit && palette.amoled_edges())
-            || (destination == Destination::Updates
-                && app.gb.statuses.iter().any(|entry| !entry.viewed))
+            || (destination == Destination::Updates && has_unseen_updates(app))
         {
             palette.accent
         } else if lit || hovered {
@@ -713,10 +716,82 @@ mod tests {
         app.page = Page::Updates;
         assert_eq!(lit(&app), [Destination::Updates]);
         assert!(Destination::Updates.actions(&app).is_empty());
+        app.page = Page::Status;
+        assert_eq!(lit(&app), [Destination::Updates]);
         app.page = Page::Communities;
         assert_eq!(lit(&app), [Destination::Communities]);
         app.page = Page::Wallpaper;
         assert_eq!(lit(&app), [Destination::Settings]);
+    }
+
+    #[test]
+    fn updates_unseen_highlight_reads_app_statuses_not_gb_statuses() {
+        let (_root, mut app) = app();
+        let now = crate::util::now();
+        app.gb.upsert_status(crate::gb::StatusEntry {
+            id: "gb-only".into(),
+            sender: "1@s.whatsapp.net".into(),
+            sender_name: Some("Ada".into()),
+            timestamp: now,
+            kind: crate::gb::StatusKind::Text,
+            text: Some("hi".into()),
+            media_path: None,
+            mime: None,
+            deleted_by_sender: false,
+            viewed: false,
+            viewers: Vec::new(),
+        });
+        assert!(!has_unseen_updates(&app));
+
+        app.statuses = vec![
+            crate::model::StatusUpdate {
+                id: "mine".into(),
+                sender: "me@s.whatsapp.net".into(),
+                sender_name: None,
+                timestamp: now,
+                from_me: true,
+                content: crate::model::Content::text("mine"),
+                background: None,
+                viewed: false,
+                download_failed: false,
+            },
+            crate::model::StatusUpdate {
+                id: "seen".into(),
+                sender: "1@s.whatsapp.net".into(),
+                sender_name: None,
+                timestamp: now,
+                from_me: false,
+                content: crate::model::Content::text("seen"),
+                background: None,
+                viewed: true,
+                download_failed: false,
+            },
+            crate::model::StatusUpdate {
+                id: "expired".into(),
+                sender: "1@s.whatsapp.net".into(),
+                sender_name: None,
+                timestamp: now - crate::model::STATUS_LIFE_SECS - 1,
+                from_me: false,
+                content: crate::model::Content::text("old"),
+                background: None,
+                viewed: false,
+                download_failed: false,
+            },
+        ];
+        assert!(!has_unseen_updates(&app));
+
+        app.statuses.push(crate::model::StatusUpdate {
+            id: "live-unseen".into(),
+            sender: "1@s.whatsapp.net".into(),
+            sender_name: None,
+            timestamp: now - 30,
+            from_me: false,
+            content: crate::model::Content::text("fresh"),
+            background: None,
+            viewed: false,
+            download_failed: false,
+        });
+        assert!(has_unseen_updates(&app));
     }
 
     #[test]

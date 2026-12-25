@@ -3062,11 +3062,64 @@ pub fn show_statuses(app: &mut App, ui: &mut egui::Ui) {
                                 }
                             }
                             _ => {
-                                draw_unavailable(
-                                    ui,
-                                    media_rect,
-                                    &gettext(locale, "Media unavailable"),
-                                );
+                                let archive_status = app.statuses.iter().find(|s| s.id == entry.id);
+                                let failed = archive_status.is_some_and(|s| s.download_failed);
+                                if failed {
+                                    let mut err_ui = ui.new_child(
+                                        egui::UiBuilder::new()
+                                            .max_rect(media_rect)
+                                            .layout(Layout::top_down(Align::Center)),
+                                    );
+                                    err_ui.add_space((media_rect.height() * 0.38).max(16.0));
+                                    theme::icon(
+                                        &mut err_ui,
+                                        Icon::CircleAlert,
+                                        32.0,
+                                        Color32::from_white_alpha(140),
+                                    );
+                                    err_ui.add_space(8.0);
+                                    theme::text(
+                                        &mut err_ui,
+                                        gettext(locale, "Could not download the picture"),
+                                        theme::regular(13.5),
+                                        Color32::from_white_alpha(180),
+                                    );
+                                    err_ui.add_space(10.0);
+                                    if theme::soft_button(
+                                        &mut err_ui,
+                                        &palette,
+                                        Some(Icon::Refresh),
+                                        &gettext(locale, "Try again"),
+                                        false,
+                                    )
+                                    .clicked()
+                                    {
+                                        app.actions.push(Action::RetryStatusMedia {
+                                            id: entry.id.clone(),
+                                        });
+                                    }
+                                } else if archive_status.is_some() || !app.statuses_loaded {
+                                    let mut load_ui = ui.new_child(
+                                        egui::UiBuilder::new()
+                                            .max_rect(media_rect)
+                                            .layout(Layout::top_down(Align::Center)),
+                                    );
+                                    load_ui.add_space((media_rect.height() * 0.42).max(16.0));
+                                    theme::spinner(&mut load_ui, 28.0, Color32::WHITE);
+                                    load_ui.add_space(10.0);
+                                    theme::text(
+                                        &mut load_ui,
+                                        gettext(locale, "Downloading the picture…"),
+                                        theme::regular(13.0),
+                                        Color32::from_white_alpha(180),
+                                    );
+                                } else {
+                                    draw_unavailable(
+                                        ui,
+                                        media_rect,
+                                        &gettext(locale, "Media unavailable"),
+                                    );
+                                }
                             }
                         },
                         StatusKind::Video => match &entry.media_path {
@@ -3236,11 +3289,67 @@ pub fn show_statuses(app: &mut App, ui: &mut egui::Ui) {
                                 }
                             }
                             _ => {
-                                draw_unavailable(
-                                    ui,
-                                    media_rect,
-                                    &gettext(locale, "Media unavailable"),
-                                );
+                                let archive_status = app.statuses.iter().find(|s| s.id == entry.id);
+                                let failed = archive_status.is_some_and(|s| s.download_failed);
+                                if failed {
+                                    let mut err_ui = ui.new_child(
+                                        egui::UiBuilder::new()
+                                            .max_rect(media_rect)
+                                            .layout(Layout::top_down(Align::Center)),
+                                    );
+                                    err_ui.add_space((media_rect.height() * 0.38).max(16.0));
+                                    theme::icon(
+                                        &mut err_ui,
+                                        Icon::CircleAlert,
+                                        32.0,
+                                        Color32::from_white_alpha(140),
+                                    );
+                                    err_ui.add_space(8.0);
+                                    theme::text(
+                                        &mut err_ui,
+                                        gettext(locale, "Could not download the video"),
+                                        theme::regular(13.5),
+                                        Color32::from_white_alpha(180),
+                                    );
+                                    err_ui.add_space(10.0);
+                                    if theme::soft_button(
+                                        &mut err_ui,
+                                        &palette,
+                                        Some(Icon::Refresh),
+                                        &gettext(locale, "Try again"),
+                                        false,
+                                    )
+                                    .clicked()
+                                    {
+                                        app.actions.push(Action::RetryStatusMedia {
+                                            id: entry.id.clone(),
+                                        });
+                                    }
+                                } else if archive_status.is_some() || !app.statuses_loaded {
+                                    app.actions.push(Action::FetchStatusVideo {
+                                        id: entry.id.clone(),
+                                    });
+                                    let mut load_ui = ui.new_child(
+                                        egui::UiBuilder::new()
+                                            .max_rect(media_rect)
+                                            .layout(Layout::top_down(Align::Center)),
+                                    );
+                                    load_ui.add_space((media_rect.height() * 0.42).max(16.0));
+                                    theme::spinner(&mut load_ui, 28.0, Color32::WHITE);
+                                    load_ui.add_space(10.0);
+                                    theme::text(
+                                        &mut load_ui,
+                                        gettext(locale, "Downloading the video…"),
+                                        theme::regular(13.0),
+                                        Color32::from_white_alpha(180),
+                                    );
+                                } else {
+                                    draw_unavailable(
+                                        ui,
+                                        media_rect,
+                                        &gettext(locale, "Media unavailable"),
+                                    );
+                                }
                             }
                         },
                         StatusKind::Text => {

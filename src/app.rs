@@ -4806,10 +4806,16 @@ impl App {
                 self.call_log_loaded = true;
             }
             Event::Statuses(statuses) => {
-                // The viewer stays on the post it shows, even when the list
-                // around it changed. The viewer marks what it shows as it
-                // draws it, so a post that moved into its place is marked
-                // only once it is seen.
+                let media_paths: Vec<(String, PathBuf)> = statuses
+                    .iter()
+                    .filter_map(|status| {
+                        status
+                            .content
+                            .media()
+                            .and_then(|media| media.path.clone())
+                            .map(|path| (status.id.clone(), path))
+                    })
+                    .collect();
                 let shown = self.shown_status_id();
                 self.statuses = statuses;
                 self.statuses_loaded = true;
@@ -4819,6 +4825,18 @@ impl App {
                         .and_then(|run| run.iter().position(|status| status.id == id))
                 {
                     self.status_index = position;
+                }
+                let mut synced = false;
+                for (id, path) in media_paths {
+                    if let Some(entry) = self.gb.statuses.iter_mut().find(|entry| entry.id == id)
+                        && entry.media_path.as_ref() != Some(&path)
+                    {
+                        entry.media_path = Some(path);
+                        synced = true;
+                    }
+                }
+                if synced {
+                    self.save_gb_statuses();
                 }
             }
             Event::StatusPosted { attempt } => {
@@ -6461,7 +6479,15 @@ impl App {
             Event::MessageRevokeBlocked { chat, id } => {
                 self.gb.revoked_preserved.insert((chat, id));
             }
-            Event::StatusUpdate(entry) => {
+            Event::StatusUpdate(mut entry) => {
+                if entry.media_path.is_none() {
+                    entry.media_path = self
+                        .statuses
+                        .iter()
+                        .find(|status| status.id == entry.id)
+                        .and_then(|status| status.content.media())
+                        .and_then(|media| media.path.clone());
+                }
                 let is_new = self.gb.upsert_status(entry.clone());
                 self.save_gb_statuses();
                 let now = crate::util::now();
@@ -9691,6 +9717,7 @@ impl App {
                     self.gb.status_reply_draft.clear();
                 }
                 if page == Page::Status {
+                    self.backend.send(Command::LoadStatuses);
                     self.show_starred = false;
                 }
                 let opens_chats = page == Page::Chats;
@@ -11428,14 +11455,15 @@ impl App {
                     let id = entry.id.clone();
                     self.save_gb_statuses();
                     let cfg = self.settings.gb.worker_config();
+                    let receipts = self.account().settings.send_read_receipts;
                     if first_view
                         && !cfg.hide_status_view_for(&sender)
-                        && !self.settings.gb.hide_second_tick
+                        && !cfg.hide_second_tick_for(&sender)
                     {
                         self.backend.send(Command::MarkStatusViewed {
                             id,
                             sender,
-                            receipts: true,
+                            receipts,
                         });
                     }
                 }
@@ -15143,13 +15171,14 @@ impl App {
                 self.video.stop();
             }
         }
-        let status_video = (self.video_status.is_some()
-            && self.video.message() == self.video_status.as_deref())
-            || (self.page == Page::Updates
-                && self
-                    .video
-                    .message()
-                    .is_some_and(|message| message.starts_with("status-video-")));
+        let updates_status_video =
+            self.video_status.is_some() && self.video.message() == self.video_status.as_deref();
+        let gb_status_video = self.page == Page::Status
+            && self
+                .video
+                .message()
+                .is_some_and(|message| message.starts_with("status-video-"));
+        let status_video = updates_status_video || gb_status_video;
         let pending_video = !self.pending.is_empty()
             && self
                 .video
@@ -15182,7 +15211,7 @@ impl App {
         let active_msg = self.video.message().map(str::to_owned);
         match self.video.poll(ctx) {
             Some(crate::video::Notice::Unsupported(path)) => {
-                if status_video {
+                if gb_status_video {
                     self.gb.status_video_failed = active_msg;
                 } else if active_msg.as_deref().is_some_and(|msg| {
                     self.gb
@@ -34860,6 +34889,254 @@ mod tests {
     }
 
     #[test]
+    fn gb_mark_status_viewed_honors_send_read_receipts_and_per_contact_hide_second_tick() {
+        let mut app = app();
+        let (backend, mut commands) = Backend::recording();
+        app.backend = backend;
+        let ctx = egui::Context::default();
+        app.settings.gb.anonymous_status_view = false;
+        app.settings.gb.ghost_mode = false;
+        app.settings.gb.hide_second_tick = false;
+
+        let make_status = |id: &str, sender: &str| crate::gb::StatusEntry {
+            id: id.into(),
+            sender: sender.into(),
+            sender_name: Some("Peer".into()),
+            timestamp: crate::util::now(),
+            kind: crate::gb::StatusKind::Text,
+            text: Some("Hi".into()),
+            media_path: None,
+            mime: None,
+            deleted_by_sender: false,
+            viewed: false,
+            viewers: Vec::new(),
+        };
+        let peer_a = "5511999990011@s.whatsapp.net";
+        let peer_b = "5511999990012@s.whatsapp.net";
+        app.gb.upsert_status(make_status("st-a", peer_a));
+        app.gb.upsert_status(make_status("st-b", peer_b));
+
+        app.account_mut().settings.send_read_receipts = false;
+        app.apply(Action::GbMarkStatusViewed("st-a".into()), &ctx);
+        assert!(matches!(
+            commands.try_recv().unwrap(),
+            Command::MarkStatusViewed {
+                id,
+                sender,
+                receipts: false,
+            } if id == "st-a" && sender == peer_a
+        ));
+
+        app.account_mut().settings.send_read_receipts = true;
+        app.settings.gb.chat_privacy.insert(
+            peer_b.into(),
+            crate::gb::ChatPrivacyOverride {
+                hide_second_tick: true,
+                ..Default::default()
+            },
+        );
+        app.apply(Action::GbMarkStatusViewed("st-b".into()), &ctx);
+        assert!(commands.try_recv().is_err());
+    }
+
+    #[test]
+    fn statuses_event_syncs_downloaded_media_path_into_gb_statuses() {
+        let mut app = app();
+        let now = crate::util::now();
+        let img_path = PathBuf::from("/tmp/status-img.jpg");
+        let vid_path = PathBuf::from("/tmp/status-vid.mp4");
+
+        app.apply_backend_event(
+            Event::StatusUpdate(crate::gb::StatusEntry {
+                id: "st-img".into(),
+                sender: "1@s.whatsapp.net".into(),
+                sender_name: Some("Ada".into()),
+                timestamp: now,
+                kind: crate::gb::StatusKind::Image,
+                text: None,
+                media_path: None,
+                mime: Some("image/jpeg".into()),
+                deleted_by_sender: false,
+                viewed: false,
+                viewers: Vec::new(),
+            }),
+            true,
+        );
+        assert_eq!(
+            app.gb
+                .statuses
+                .iter()
+                .find(|s| s.id == "st-img")
+                .unwrap()
+                .media_path,
+            None
+        );
+
+        app.apply_backend_event(
+            Event::Statuses(vec![
+                crate::model::StatusUpdate {
+                    id: "st-img".into(),
+                    sender: "1@s.whatsapp.net".into(),
+                    sender_name: Some("Ada".into()),
+                    timestamp: now,
+                    from_me: false,
+                    content: Content::Image {
+                        caption: None,
+                        media: crate::model::Media {
+                            mime: "image/jpeg".into(),
+                            size: 10,
+                            width: None,
+                            height: None,
+                            album: None,
+                            path: Some(img_path.clone()),
+                            state: Default::default(),
+                            view_once: false,
+                        },
+                        motion: None,
+                    },
+                    background: None,
+                    viewed: false,
+                    download_failed: false,
+                },
+                crate::model::StatusUpdate {
+                    id: "st-vid".into(),
+                    sender: "1@s.whatsapp.net".into(),
+                    sender_name: Some("Ada".into()),
+                    timestamp: now,
+                    from_me: false,
+                    content: Content::Video {
+                        caption: None,
+                        media: crate::model::Media {
+                            mime: "video/mp4".into(),
+                            size: 20,
+                            width: None,
+                            height: None,
+                            album: None,
+                            path: Some(vid_path.clone()),
+                            state: Default::default(),
+                            view_once: false,
+                        },
+                        seconds: Some(3),
+                        gif: false,
+                        note: false,
+                    },
+                    background: None,
+                    viewed: false,
+                    download_failed: false,
+                },
+            ]),
+            true,
+        );
+        assert_eq!(
+            app.gb
+                .statuses
+                .iter()
+                .find(|s| s.id == "st-img")
+                .unwrap()
+                .media_path
+                .as_ref(),
+            Some(&img_path)
+        );
+
+        app.apply_backend_event(
+            Event::StatusUpdate(crate::gb::StatusEntry {
+                id: "st-vid".into(),
+                sender: "1@s.whatsapp.net".into(),
+                sender_name: Some("Ada".into()),
+                timestamp: now,
+                kind: crate::gb::StatusKind::Video,
+                text: None,
+                media_path: None,
+                mime: Some("video/mp4".into()),
+                deleted_by_sender: false,
+                viewed: false,
+                viewers: Vec::new(),
+            }),
+            true,
+        );
+        assert_eq!(
+            app.gb
+                .statuses
+                .iter()
+                .find(|s| s.id == "st-vid")
+                .unwrap()
+                .media_path
+                .as_ref(),
+            Some(&vid_path)
+        );
+    }
+
+    #[test]
+    fn page_status_fetches_undownloaded_video_once_on_demand() {
+        let mut app = app();
+        let (backend, mut commands) = Backend::recording();
+        app.backend = backend;
+        let ctx = egui::Context::default();
+        app.attach(&ctx);
+        let now = crate::util::now();
+        app.page = Page::Status;
+        app.statuses_loaded = true;
+        app.statuses = vec![crate::model::StatusUpdate {
+            id: "st-vid".into(),
+            sender: "1@s.whatsapp.net".into(),
+            sender_name: Some("Ada".into()),
+            timestamp: now,
+            from_me: false,
+            content: Content::Video {
+                caption: None,
+                media: crate::model::Media {
+                    mime: "video/mp4".into(),
+                    size: 20,
+                    width: None,
+                    height: None,
+                    album: None,
+                    path: None,
+                    state: Default::default(),
+                    view_once: false,
+                },
+                seconds: Some(3),
+                gif: false,
+                note: false,
+            },
+            background: None,
+            viewed: false,
+            download_failed: false,
+        }];
+        app.gb.upsert_status(crate::gb::StatusEntry {
+            id: "st-vid".into(),
+            sender: "1@s.whatsapp.net".into(),
+            sender_name: Some("Ada".into()),
+            timestamp: now,
+            kind: crate::gb::StatusKind::Video,
+            text: None,
+            media_path: None,
+            mime: Some("video/mp4".into()),
+            deleted_by_sender: false,
+            viewed: false,
+            viewers: Vec::new(),
+        });
+        app.gb.status_selected = Some("st-vid".into());
+
+        for _ in 0..2 {
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(1000.0, 700.0),
+                )),
+                ..Default::default()
+            };
+            let mut output = ctx.run_ui(input, |ui| crate::ui::gb::show_statuses(&mut app, ui));
+            output.textures_delta.clear();
+            app.apply_actions(&ctx);
+        }
+
+        let fetches: Vec<_> = std::iter::from_fn(|| commands.try_recv().ok())
+            .filter(|cmd| matches!(cmd, Command::FetchStatusMedia { id } if id == "st-vid"))
+            .collect();
+        assert_eq!(fetches.len(), 1);
+    }
+
+    #[test]
     fn ghost_read_receipts_on_reply_respects_send_read_receipts_played_and_all_reply_actions() {
         let mut app = app();
         let (backend, mut commands) = Backend::recording();
@@ -35390,6 +35667,73 @@ mod name_tests {
         app.tick_video(&ctx);
         assert_eq!(app.video.message(), None, "the next post stops it");
         assert_eq!(app.video_status, None, "and may start its own");
+    }
+
+    #[test]
+    fn tick_video_separates_page_status_and_page_updates_unsupported() {
+        let mut app = app();
+        let ctx = egui::Context::default();
+        let sample = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/tests/fixtures/video/sample.mp4"
+        );
+        app.page = Page::Status;
+        app.open_chat = Some("2@s.whatsapp.net".into());
+        let bubble = app.video.side();
+        app.video
+            .toggle("status-video-st1", std::path::Path::new(sample));
+        app.tick_video(&ctx);
+        assert_eq!(app.video.message(), Some("status-video-st1"));
+        assert!(app.video.side() > bubble);
+
+        let dir = tempfile::tempdir().unwrap();
+        let bad_path = dir.path().join("broken.mp4");
+        std::fs::write(&bad_path, b"not a video").unwrap();
+        app.video.stop();
+        app.gb.status_video_failed = None;
+        app.actions.clear();
+        app.video.toggle("status-video-bad", &bad_path);
+        let started = std::time::Instant::now();
+        while app.video.message().is_some() {
+            assert!(started.elapsed() < Duration::from_secs(5));
+            app.tick_video(&ctx);
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(
+            app.gb.status_video_failed.as_deref(),
+            Some("status-video-bad")
+        );
+        assert!(
+            !app.actions
+                .iter()
+                .any(|action| matches!(action, Action::OpenFile(_)))
+        );
+
+        app.page = Page::Updates;
+        app.gb.status_video_failed = None;
+        app.actions.clear();
+        let bad_str = bad_path.to_string_lossy().into_owned();
+        app.statuses = vec![video_status("st-upd", Some(&bad_str))];
+        app.apply(Action::OpenStatusSender("1@s.whatsapp.net".into()), &ctx);
+        app.apply(
+            Action::PlayVideo {
+                message: "st-upd".into(),
+                path: bad_path.clone(),
+            },
+            &ctx,
+        );
+        let started = std::time::Instant::now();
+        while app.video.message().is_some() {
+            assert!(started.elapsed() < Duration::from_secs(5));
+            app.tick_video(&ctx);
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(app.gb.status_video_failed, None);
+        assert!(
+            app.actions
+                .iter()
+                .any(|action| matches!(action, Action::OpenFile(path) if path == &bad_path))
+        );
     }
 
     #[test]

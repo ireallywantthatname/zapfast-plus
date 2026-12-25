@@ -7552,8 +7552,6 @@ impl Worker {
             .join(format!("{safe_id}.pb"))
     }
 
-    /// Captures incoming `status@broadcast` updates (text, photo, video, revoke)
-    /// for anonymous viewing, anti-delete retention, and one-click saving.
     fn ingest_gb_status(&mut self, message: &Arc<wa::Message>, info: &MessageInfo) {
         let base = message.base_message();
         if let Some(protocol) = base.protocol_message.as_option()
@@ -7572,122 +7570,51 @@ impl Worker {
             .name_for(&sender)
             .or_else(|| (!info.push_name.is_empty()).then(|| info.push_name.to_string()));
         let timestamp = info.timestamp.as_secs();
-        // Discard status updates already past WhatsApp's 24-hour lifetime.
         if timestamp > 0
             && crate::util::now().saturating_sub(timestamp) >= crate::gb::STATUS_EXPIRY_SECS
         {
             return;
         }
         let id = info.id.to_string();
-        // Cache the raw protobuf so replying to this status builds an authentic
-        // WhatsApp quoted-status ContextInfo.
-        let raw_path = self.status_raw_path(&id);
-        let raw_bytes = message.encode_to_vec();
-        tokio::spawn(async move {
-            if let Some(parent) = raw_path.parent() {
-                let _ = tokio::fs::create_dir_all(parent).await;
-            }
-            let _ = tokio::fs::write(&raw_path, &raw_bytes).await;
-        });
 
         if let Some(image) = base.image_message.as_option() {
             let mime = image.mimetype.clone().or_else(|| Some("image/jpeg".into()));
             let entry = crate::gb::StatusEntry {
-                id: id.clone(),
+                id,
                 sender,
                 sender_name,
                 timestamp,
                 kind: crate::gb::StatusKind::Image,
                 text: non_empty(&image.caption),
                 media_path: None,
-                mime: mime.clone(),
+                mime,
                 deleted_by_sender: false,
                 viewed: info.source.is_from_me,
                 viewers: Vec::new(),
             };
-            self.emit(Event::StatusUpdate(entry.clone()));
-            if let Some(client) = self.client.clone() {
-                let downloadable = image.clone();
-                let dir = self.dirs.media_cache_dir().join("statuses");
-                let safe_id: String = id
-                    .chars()
-                    .map(|c| if c.is_ascii_alphanumeric() { c } else { '_' })
-                    .collect();
-                let ext = extension_for(mime.as_deref().unwrap_or("image/jpeg"), None);
-                let path = dir.join(format!("{safe_id}.{ext}"));
-                let events = self.events.clone();
-                let waker = self.waker.clone();
-                tokio::spawn(async move {
-                    let _ = tokio::fs::create_dir_all(&dir).await;
-                    if let Ok(saved) = fetch_attachment(
-                        &client,
-                        &downloadable,
-                        &dir,
-                        &path,
-                        ATTACHMENT_DOWNLOAD_LIMIT,
-                        false,
-                        None,
-                        None,
-                    )
-                    .await
-                    {
-                        let mut updated = entry;
-                        updated.media_path = Some(saved);
-                        let _ = events.send(Event::StatusUpdate(updated));
-                        waker.wake();
-                    }
-                });
-            }
+            self.emit(Event::StatusUpdate(entry));
             return;
         }
-        if let Some(video) = base.video_message.as_option() {
+        if let Some(video) = base
+            .video_message
+            .as_option()
+            .or(base.ptv_message.as_option())
+        {
             let mime = video.mimetype.clone().or_else(|| Some("video/mp4".into()));
             let entry = crate::gb::StatusEntry {
-                id: id.clone(),
+                id,
                 sender,
                 sender_name,
                 timestamp,
                 kind: crate::gb::StatusKind::Video,
                 text: non_empty(&video.caption),
                 media_path: None,
-                mime: mime.clone(),
+                mime,
                 deleted_by_sender: false,
                 viewed: info.source.is_from_me,
                 viewers: Vec::new(),
             };
-            self.emit(Event::StatusUpdate(entry.clone()));
-            if let Some(client) = self.client.clone() {
-                let downloadable = video.clone();
-                let dir = self.dirs.media_cache_dir().join("statuses");
-                let safe_id: String = id
-                    .chars()
-                    .map(|c| if c.is_ascii_alphanumeric() { c } else { '_' })
-                    .collect();
-                let ext = extension_for(mime.as_deref().unwrap_or("video/mp4"), None);
-                let path = dir.join(format!("{safe_id}.{ext}"));
-                let events = self.events.clone();
-                let waker = self.waker.clone();
-                tokio::spawn(async move {
-                    let _ = tokio::fs::create_dir_all(&dir).await;
-                    if let Ok(saved) = fetch_attachment(
-                        &client,
-                        &downloadable,
-                        &dir,
-                        &path,
-                        ATTACHMENT_DOWNLOAD_LIMIT,
-                        false,
-                        None,
-                        None,
-                    )
-                    .await
-                    {
-                        let mut updated = entry;
-                        updated.media_path = Some(saved);
-                        let _ = events.send(Event::StatusUpdate(updated));
-                        waker.wake();
-                    }
-                });
-            }
+            self.emit(Event::StatusUpdate(entry));
             return;
         }
         if let Some(text) = base.text_content() {
@@ -16849,9 +16776,17 @@ impl Worker {
             return;
         };
         let status_jid: Jid = "status@broadcast".parse().expect("valid status jid");
-        let original = std::fs::read(self.status_raw_path(&status_id))
+        let original = self
+            .archive
+            .status_raw(&status_id)
             .ok()
+            .flatten()
             .and_then(|bytes| wa::Message::decode_from_slice(&bytes).ok())
+            .or_else(|| {
+                std::fs::read(self.status_raw_path(&status_id))
+                    .ok()
+                    .and_then(|bytes| wa::Message::decode_from_slice(&bytes).ok())
+            })
             .unwrap_or_else(|| {
                 let mut msg = wa::Message::default();
                 match status_kind {
@@ -16946,6 +16881,17 @@ impl Worker {
         client: &Client,
         audience: crate::gb::StatusAudienceSpec,
     ) -> Result<(Vec<Jid>, whatsapp_rust::StatusPrivacySetting), String> {
+        self.resolve_status_recipients_with_audience(
+            client.status().audience().as_deref(),
+            audience,
+        )
+    }
+
+    fn resolve_status_recipients_with_audience(
+        &self,
+        phone_audience: Option<&wa::sync_action_value::StatusPrivacyAction>,
+        audience: crate::gb::StatusAudienceSpec,
+    ) -> Result<(Vec<Jid>, whatsapp_rust::StatusPrivacySetting), String> {
         use wa::sync_action_value::status_privacy_action::StatusDistributionMode;
         use whatsapp_rust::StatusPrivacySetting;
 
@@ -16981,6 +16927,36 @@ impl Worker {
             }
         };
 
+        let collect_denied = |raws: &[String]| -> Result<HashSet<String>, String> {
+            let mut denied: HashSet<String> = HashSet::new();
+            for raw in raws {
+                if let Ok(parsed) = raw.parse::<Jid>() {
+                    let bare = parsed.to_non_ad();
+                    let canonical = self.canonical(&bare);
+                    if bare.is_lid() && canonical.ends_with("@lid") {
+                        return Err(crate::i18n::gettext(
+                            self.locale,
+                            "Your status audience names someone this device does not know yet",
+                        )
+                        .into_owned());
+                    }
+                    denied.insert(bare.to_string());
+                    denied.insert(canonical);
+                } else {
+                    let canonical = self.canonical_str(raw);
+                    if raw.trim().ends_with("@lid") && canonical.ends_with("@lid") {
+                        return Err(crate::i18n::gettext(
+                            self.locale,
+                            "Your status audience names someone this device does not know yet",
+                        )
+                        .into_owned());
+                    }
+                    denied.insert(canonical);
+                }
+            }
+            Ok(denied)
+        };
+
         let mut all_local: Vec<Jid> = Vec::new();
         let mut all_seen: HashSet<String> = HashSet::new();
         if let Ok(contacts) = self.archive.contacts() {
@@ -17009,16 +16985,7 @@ impl Worker {
                 return Ok((recipients, StatusPrivacySetting::AllowList));
             }
             crate::gb::StatusAudienceMode::Exclude => {
-                let mut denied: HashSet<String> = HashSet::new();
-                for raw in audience.jids {
-                    if let Ok(parsed) = raw.parse::<Jid>() {
-                        let bare = parsed.to_non_ad();
-                        denied.insert(bare.to_string());
-                        denied.insert(self.canonical(&bare));
-                    } else {
-                        denied.insert(self.canonical_str(&raw));
-                    }
-                }
+                let denied = collect_denied(&audience.jids)?;
                 let recipients: Vec<Jid> = all_local
                     .into_iter()
                     .filter(|jid| {
@@ -17044,22 +17011,36 @@ impl Worker {
             crate::gb::StatusAudienceMode::Default => {}
         }
 
-        let Some(audience) = client.status().audience() else {
-            if all_local.is_empty() {
-                return Err(
-                    "No known contacts available to publish Status. Sync contacts or select recipients first."
-                        .to_owned(),
-                );
-            }
-            return Ok((all_local, StatusPrivacySetting::Contacts));
+        let Some(phone_audience) = phone_audience else {
+            return Err(crate::i18n::gettext(
+                self.locale,
+                "Your status audience has not reached this device yet",
+            )
+            .into_owned());
         };
 
-        let mode = audience.mode.and_then(|value| value.as_known());
+        let Some(mode) = phone_audience.mode.and_then(|value| value.as_known()) else {
+            return Err(crate::i18n::gettext(
+                self.locale,
+                "Your status audience has not reached this device yet",
+            )
+            .into_owned());
+        };
+
         match mode {
-            Some(StatusDistributionMode::ALLOW_LIST) => {
+            StatusDistributionMode::CONTACTS => {
+                if all_local.is_empty() {
+                    return Err(
+                        "No known contacts available to publish Status. Sync contacts first."
+                            .to_owned(),
+                    );
+                }
+                Ok((all_local, StatusPrivacySetting::Contacts))
+            }
+            StatusDistributionMode::ALLOW_LIST => {
                 let mut recipients = Vec::new();
                 let mut seen = HashSet::new();
-                for raw in &audience.user_jid {
+                for raw in &phone_audience.user_jid {
                     push_unique(&mut recipients, &mut seen, raw);
                 }
                 if recipients.is_empty() {
@@ -17067,10 +17048,10 @@ impl Worker {
                 }
                 Ok((recipients, StatusPrivacySetting::AllowList))
             }
-            Some(StatusDistributionMode::CUSTOM_LIST) => {
+            StatusDistributionMode::CLOSE_FRIENDS | StatusDistributionMode::CUSTOM_LIST => {
                 let mut recipients = Vec::new();
                 let mut seen = HashSet::new();
-                for list in &audience.custom_lists {
+                for list in &phone_audience.custom_lists {
                     if list.is_selected.unwrap_or(false) {
                         for raw in &list.user_jid {
                             push_unique(&mut recipients, &mut seen, raw);
@@ -17078,26 +17059,12 @@ impl Worker {
                     }
                 }
                 if recipients.is_empty() {
-                    for raw in &audience.user_jid {
-                        push_unique(&mut recipients, &mut seen, raw);
-                    }
-                }
-                if recipients.is_empty() {
                     return Err("Selected Status custom list has no eligible contacts".to_owned());
                 }
                 Ok((recipients, StatusPrivacySetting::AllowList))
             }
-            Some(StatusDistributionMode::DENY_LIST) => {
-                let mut denied: HashSet<String> = HashSet::new();
-                for raw in &audience.user_jid {
-                    if let Ok(parsed) = raw.parse::<Jid>() {
-                        let bare = parsed.to_non_ad();
-                        denied.insert(bare.to_string());
-                        denied.insert(self.canonical(&bare));
-                    } else {
-                        denied.insert(self.canonical_str(raw));
-                    }
-                }
+            StatusDistributionMode::DENY_LIST => {
+                let denied = collect_denied(&phone_audience.user_jid)?;
                 let recipients: Vec<Jid> = all_local
                     .into_iter()
                     .filter(|jid| {
@@ -17109,15 +17076,11 @@ impl Worker {
                 }
                 Ok((recipients, StatusPrivacySetting::DenyList))
             }
-            _ => {
-                if all_local.is_empty() {
-                    return Err(
-                        "No known contacts available to publish Status. Sync contacts first."
-                            .to_owned(),
-                    );
-                }
-                Ok((all_local, StatusPrivacySetting::Contacts))
-            }
+            _ => Err(crate::i18n::gettext(
+                self.locale,
+                "Your status audience has not reached this device yet",
+            )
+            .into_owned()),
         }
     }
 
@@ -29286,6 +29249,152 @@ mod receipt_tests {
         // names: the queue it belonged to is gone.
         worker.advance_serial_forward("a");
         assert!(worker.forward_queue.is_none());
+    }
+
+    #[test]
+    fn resolve_status_recipients_fails_closed_on_unsynced_default_and_unmapped_lid() {
+        use wa::sync_action_value::StatusPrivacyAction;
+        use wa::sync_action_value::status_privacy_action::StatusDistributionMode;
+        use whatsapp_rust::StatusPrivacySetting;
+
+        let (mut worker, _events, _inbox, _wa) = worker();
+        let c1 = "15550000001@s.whatsapp.net";
+        let c2 = "15550000002@s.whatsapp.net";
+        for id in [c1, c2] {
+            worker
+                .archive
+                .upsert_contact(&crate::model::Contact {
+                    id: id.into(),
+                    saved: true,
+                    ..Default::default()
+                })
+                .unwrap();
+        }
+
+        let default_spec = || crate::gb::StatusAudienceSpec {
+            mode: crate::gb::StatusAudienceMode::Default,
+            jids: Vec::new(),
+        };
+
+        assert!(
+            worker
+                .resolve_status_recipients_with_audience(None, default_spec())
+                .is_err()
+        );
+
+        let unknown_mode = StatusPrivacyAction::default();
+        assert!(
+            worker
+                .resolve_status_recipients_with_audience(Some(&unknown_mode), default_spec())
+                .is_err()
+        );
+
+        let mut empty_close_friends = StatusPrivacyAction::default();
+        empty_close_friends.mode = Some(StatusDistributionMode::CLOSE_FRIENDS.into());
+        assert!(
+            worker
+                .resolve_status_recipients_with_audience(Some(&empty_close_friends), default_spec())
+                .is_err()
+        );
+
+        let mut deny_unmapped_lid = StatusPrivacyAction::default();
+        deny_unmapped_lid.mode = Some(StatusDistributionMode::DENY_LIST.into());
+        deny_unmapped_lid.user_jid = vec!["42@lid".into()];
+        assert!(
+            worker
+                .resolve_status_recipients_with_audience(Some(&deny_unmapped_lid), default_spec())
+                .is_err()
+        );
+
+        let exclude_unmapped_lid = crate::gb::StatusAudienceSpec {
+            mode: crate::gb::StatusAudienceMode::Exclude,
+            jids: vec!["42@lid".into()],
+        };
+        assert!(
+            worker
+                .resolve_status_recipients_with_audience(None, exclude_unmapped_lid.clone())
+                .is_err()
+        );
+
+        worker.lid_to_pn.insert("42".into(), "15550000002".into());
+        let (recipients, privacy) = worker
+            .resolve_status_recipients_with_audience(Some(&deny_unmapped_lid), default_spec())
+            .unwrap();
+        assert_eq!(privacy, StatusPrivacySetting::DenyList);
+        assert_eq!(recipients, vec![c1.parse::<Jid>().unwrap()]);
+
+        let (recipients, privacy) = worker
+            .resolve_status_recipients_with_audience(None, exclude_unmapped_lid)
+            .unwrap();
+        assert_eq!(privacy, StatusPrivacySetting::DenyList);
+        assert_eq!(recipients, vec![c1.parse::<Jid>().unwrap()]);
+    }
+
+    #[test]
+    fn status_ingest_does_not_duplicate_raw_files_or_eagerly_download_videos() {
+        let (mut worker, events, _inbox, _wa) = worker();
+        let now = crate::util::now();
+        let make_info = |id: &str| MessageInfo {
+            id: id.into(),
+            source: MessageSource {
+                chat: Jid::status_broadcast(),
+                sender: PEER.parse().unwrap(),
+                ..Default::default()
+            },
+            timestamp: whatsapp_rust::wacore::time::from_secs(now).unwrap(),
+            ..Default::default()
+        };
+
+        let mut img_msg = wa::Message::default();
+        let mut image = wa::message::ImageMessage::default();
+        image.mimetype = Some("image/jpeg".into());
+        image.caption = Some("photo status".into());
+        img_msg.image_message = MessageField::some(image);
+        worker.ingest(&Arc::new(img_msg), &make_info("st-img"));
+
+        let mut vid_msg = wa::Message::default();
+        let mut video = wa::message::VideoMessage::default();
+        video.mimetype = Some("video/mp4".into());
+        video.caption = Some("video status".into());
+        vid_msg.video_message = MessageField::some(video);
+        worker.ingest(&Arc::new(vid_msg), &make_info("st-vid"));
+
+        assert!(worker.archive.status_raw("st-img").unwrap().is_some());
+        assert!(worker.archive.status_raw("st-vid").unwrap().is_some());
+        assert!(!worker.status_raw_path("st-img").exists());
+        assert!(!worker.status_raw_path("st-vid").exists());
+        assert!(
+            worker
+                .archive
+                .status("st-img")
+                .unwrap()
+                .unwrap()
+                .download_failed
+        );
+        assert!(
+            !worker
+                .archive
+                .status("st-vid")
+                .unwrap()
+                .unwrap()
+                .download_failed
+        );
+
+        let emitted: Vec<_> = events.try_iter().collect();
+        let gb_updates: Vec<_> = emitted
+            .iter()
+            .filter_map(|event| match event {
+                Event::StatusUpdate(entry) => Some(entry),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(gb_updates.len(), 2);
+        assert!(gb_updates.iter().all(|entry| entry.media_path.is_none()));
+        assert!(
+            emitted
+                .iter()
+                .any(|event| matches!(event, Event::Statuses(_)))
+        );
     }
 
     pub(super) fn worker() -> (
