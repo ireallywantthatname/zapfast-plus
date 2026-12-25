@@ -821,11 +821,11 @@ fn controls(ui: &mut egui::Ui, app: &mut App, call: &CallUpdate, palette: &Palet
     // library refuses to turn a group's voice call into one, so no button
     // offers it.
     let camera = call.group.is_none() || call.video;
-    let buttons = if camera { 3.0 } else { 2.0 };
+    let buttons = if camera { 4.0 } else { 3.0 };
     {
+        ui.spacing_mut().item_spacing.x = CONTROL_GAP;
         let width = buttons * CONTROL + (buttons - 1.0) * CONTROL_GAP;
         ui.add_space(((ui.available_width() - width) / 2.0).max(0.0));
-        ui.spacing_mut().item_spacing.x = CONTROL_GAP;
 
         // The engine's own mute, which also tells the peer.
         let (icon, tip, fill, tint) = if call.muted {
@@ -1808,6 +1808,115 @@ mod tests {
             "the preview stays at its drop position"
         );
         assert!(bounds.contains_rect(moved), "{moved:?} leaves {bounds:?}");
+    }
+
+    #[test]
+    fn controls_fit_centered_at_popout_min_size() {
+        let root = tempfile::tempdir().unwrap();
+        let mut app = App::headless(
+            crate::paths::AppDirs::under(root.path()),
+            crate::settings::Settings::default(),
+        )
+        .0;
+        let palette = app.palette;
+        let window = Rect::from_min_size(egui::Pos2::ZERO, POPOUT_MIN_SIZE);
+        let area = window.shrink(POPOUT_PADDING);
+        let layout = CallLayout::new(area, true);
+
+        for (camera, expected_buttons) in [(true, 4.0), (false, 3.0)] {
+            let call = CallUpdate {
+                generation: 1,
+                chat: "1@s.whatsapp.net".into(),
+                direction: crate::model::CallDirection::Outgoing,
+                video: false,
+                phase: CallPhase::Active,
+                started: Some(Instant::now()),
+                muted: false,
+                camera_on: false,
+                speaker_muted: false,
+                remote_video: false,
+                video_requested: false,
+                outcome: None,
+                peer_audio: None,
+                lost_devices: Vec::new(),
+                microphone: None,
+                speaker: None,
+                camera: None,
+                group: (!camera).then(crate::calls::GroupCall::default),
+            };
+            let ctx = egui::Context::default();
+            let mut run = |events| -> (Rect, Vec<Action>) {
+                app.actions.clear();
+                let input = egui::RawInput {
+                    screen_rect: Some(window),
+                    events,
+                    ..Default::default()
+                };
+                let mut row = Rect::NOTHING;
+                let mut output = ctx.run_ui(input, |ui| {
+                    let response = ui.scope_builder(
+                        egui::UiBuilder::new()
+                            .max_rect(layout.buttons)
+                            .layout(Layout::left_to_right(Align::Center)),
+                        |ui| controls(ui, &mut app, &call, &palette),
+                    );
+                    row = response.response.rect;
+                });
+                output.textures_delta.clear();
+                (row, std::mem::take(&mut app.actions))
+            };
+
+            let (row, _) = run(Vec::new());
+            let expected_width =
+                expected_buttons * CONTROL + (expected_buttons - 1.0) * CONTROL_GAP;
+            let expected_left = layout.buttons.center().x - expected_width / 2.0;
+            let expected_right = layout.buttons.center().x + expected_width / 2.0;
+            assert!(
+                layout.buttons.expand(0.5).contains_rect(row),
+                "camera={camera}: {row:?} overflows {:?}",
+                layout.buttons
+            );
+            assert!(
+                window.contains_rect(row),
+                "camera={camera}: {row:?} overflows {window:?}"
+            );
+            assert!(
+                (row.right() - expected_right).abs() < 0.5,
+                "camera={camera}: row right {} != {expected_right}",
+                row.right()
+            );
+
+            let mut click = |pos: egui::Pos2| -> Vec<Action> {
+                let press = |pressed| egui::Event::PointerButton {
+                    pos,
+                    button: egui::PointerButton::Primary,
+                    pressed,
+                    modifiers: egui::Modifiers::NONE,
+                };
+                run(vec![egui::Event::PointerMoved(pos), press(true)]);
+                run(vec![press(false)]).1
+            };
+
+            let mute_center = egui::pos2(expected_left + CONTROL / 2.0, row.center().y);
+            assert!(window.contains(mute_center));
+            let mute_actions = click(mute_center);
+            assert!(
+                mute_actions
+                    .iter()
+                    .any(|action| matches!(action, Action::SetCallMuted(true))),
+                "camera={camera}: clicking mute at {mute_center:?} produced {mute_actions:?}"
+            );
+
+            let hangup_center = egui::pos2(expected_right - CONTROL / 2.0, row.center().y);
+            assert!(window.contains(hangup_center));
+            let hangup_actions = click(hangup_center);
+            assert!(
+                hangup_actions
+                    .iter()
+                    .any(|action| matches!(action, Action::HangupCall)),
+                "camera={camera}: clicking hang up at {hangup_center:?} produced {hangup_actions:?}"
+            );
+        }
     }
 
     #[test]
