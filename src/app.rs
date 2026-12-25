@@ -61,6 +61,8 @@ pub struct CallTexture {
 /// A pane that scrolls on its own, which a scroll gesture stays with.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ScrollPane {
+    /// The navigation buttons around the compact chat list in a short window.
+    Rail,
     /// The chat list, or the rail's avatars while the list is hidden.
     Chats,
     /// The open chat's messages.

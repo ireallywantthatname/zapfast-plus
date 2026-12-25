@@ -298,6 +298,8 @@ pub fn show(app: &mut App, ui: &mut egui::Ui, hidden: bool) {
         // under the edge.
         let fits = ui.available_height() >= minimum;
         let height = ui.available_height().max(minimum);
+        let pane = crate::app::ScrollPane::Rail;
+        let carried = app.scroll_route.take(pane);
         let mut area = egui::ScrollArea::vertical()
             .id_salt("navigation-rail")
             .auto_shrink([false, false])
@@ -306,7 +308,7 @@ pub fn show(app: &mut App, ui: &mut egui::Ui, hidden: bool) {
         if fits {
             area = area.vertical_scroll_offset(0.0);
         }
-        area.show(ui, |ui| {
+        let output = area.show(ui, |ui| {
             ui.set_height(height);
             for (index, destination) in top.into_iter().enumerate() {
                 if index > 0 {
@@ -331,6 +333,12 @@ pub fn show(app: &mut App, ui: &mut egui::Ui, hidden: bool) {
                         ui.spacing_mut().item_spacing.y = row_gap;
                         super::chats::compact_list(app, ui);
                     },
+                );
+            }
+            if carried != 0.0 && !fits {
+                ui.scroll_with_delta_animation(
+                    vec2(0.0, carried),
+                    egui::style::ScrollAnimation::none(),
                 );
             }
             let rest = (ui.available_height() - foot).max(0.0);
@@ -446,6 +454,9 @@ pub fn show(app: &mut App, ui: &mut egui::Ui, hidden: bool) {
                 super::accounts::avatar_button(app, ui, AVATAR).tab_stop(Stop::Profile);
             });
         });
+        if minimum > output.inner_rect.height() {
+            app.scroll_route.place(pane, output.inner_rect);
+        }
     });
     let rect = response.response.rect;
     ui.ctx().data_mut(|data| data.insert_temp(rect_id(), rect));
