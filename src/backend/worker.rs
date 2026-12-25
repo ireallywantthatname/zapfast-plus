@@ -11116,8 +11116,9 @@ impl Worker {
                 let events = self.events.clone();
                 let waker = self.waker.clone();
                 tokio::task::spawn_blocking(move || {
-                    let result = image::open(&path)
+                    let result = crate::archive::once::read(&path)
                         .map_err(|error| error.to_string())
+                        .and_then(|bytes| crate::bounded_image::decode_photo(&bytes))
                         .map(|img| {
                             let rgba = img.to_rgba8();
                             let (width, height) = rgba.dimensions();

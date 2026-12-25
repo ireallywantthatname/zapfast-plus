@@ -497,6 +497,10 @@ fn image_limits() -> image::Limits {
 
 /// Read a bounded encoded source even if its file grows while it is being read.
 fn image_source(path: &Path) -> Option<Vec<u8>> {
+    if crate::archive::once::protected(path) {
+        let bytes = crate::archive::once::read(path).ok()?;
+        return (bytes.len() as u64 <= MAX_IMAGE_BYTES).then_some(bytes);
+    }
     let file = std::fs::File::open(path).ok()?;
     if file.metadata().ok()?.len() > MAX_IMAGE_BYTES {
         return None;
@@ -628,8 +632,11 @@ fn to_color_image(image: &image::RgbaImage) -> ColorImage {
 
 /// Decodes MP4 to scaled RGBA frames with `ffmpeg`.
 fn decode_video(path: &Path, limit: usize) -> Option<Decoded> {
-    // Decode WhatsApp's H.264 MP4s in-process and use ffmpeg for other codecs.
-    decode_mp4(path, limit).or_else(|| decode_with_ffmpeg(path, limit))
+    decode_mp4(path, limit).or_else(|| {
+        (!crate::archive::once::protected(path))
+            .then(|| decode_with_ffmpeg(path, limit))
+            .flatten()
+    })
 }
 
 /// The demuxer `ffmpeg` and `ffprobe` must read a file with, or `None` for
@@ -697,6 +704,11 @@ fn ffmpeg_size(width: u32, height: u32) -> (u32, u32) {
 
 /// Decodes an MP4 video track in-process.
 fn decode_mp4(path: &Path, limit: usize) -> Option<Decoded> {
+    if crate::archive::once::protected(path) {
+        let bytes = crate::archive::once::read(path).ok()?;
+        let size = bytes.len() as u64;
+        return decode_mp4_from(std::io::Cursor::new(bytes), size, limit);
+    }
     let file = std::fs::File::open(path).ok()?;
     let size = file.metadata().ok()?.len();
     decode_mp4_from(std::io::BufReader::new(file), size, limit)
@@ -1046,12 +1058,21 @@ fn decode_mp4_first_frame<R: std::io::Read + std::io::Seek>(
 
 /// Streaming MP4 poster reader: reads only the container header and first keyframe from disk.
 fn poster_mp4_file(path: &Path) -> Option<Poster> {
+    if crate::archive::once::protected(path) {
+        let bytes = crate::archive::once::read(path).ok()?;
+        let size = bytes.len() as u64;
+        return poster_mp4_from(std::io::Cursor::new(bytes), size);
+    }
     let file = std::fs::File::open(path).ok()?;
     let size = file.metadata().ok()?.len();
+    poster_mp4_from(std::io::BufReader::new(file), size)
+}
+
+fn poster_mp4_from<R: std::io::Read + std::io::Seek>(reader: R, size: u64) -> Option<Poster> {
     if size == 0 {
         return None;
     }
-    let mut mp4 = mp4::Mp4Reader::read_header(std::io::BufReader::new(file), size).ok()?;
+    let mut mp4 = mp4::Mp4Reader::read_header(reader, size).ok()?;
     let (track_id, width, height, sps_pps, count) = {
         let track = mp4
             .tracks()
@@ -1172,7 +1193,8 @@ pub fn poster_file(path: &Path) -> Option<Poster> {
     {
         return mp4_poster;
     }
-    if crate::ffmpeg::ensure_available().is_ok()
+    if !crate::archive::once::protected(path)
+        && crate::ffmpeg::ensure_available().is_ok()
         && let Some(ff_poster) = poster_file_ffmpeg(path, mp4_poster.as_ref())
     {
         return Some(ff_poster);
@@ -3121,6 +3143,25 @@ Input #0, mov,mp4, from 'phone.mov':
             poster.seconds
         );
         assert!(poster.picture.is_some());
+    }
+
+    #[test]
+    fn poster_mp4_from_decodes_in_memory_cursor_matching_file_reader() {
+        let sample = include_bytes!("../tests/fixtures/video/sample.mp4");
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("sample.mp4");
+        std::fs::write(&path, sample).expect("write sample");
+
+        let from_file = poster_mp4_file(&path).expect("file poster");
+        let from_cursor = poster_mp4_from(std::io::Cursor::new(sample), sample.len() as u64)
+            .expect("cursor poster");
+        assert_eq!(from_cursor.width, from_file.width);
+        assert_eq!(from_cursor.height, from_file.height);
+        assert_eq!(from_cursor.seconds, from_file.seconds);
+        assert_eq!(
+            from_cursor.picture.as_ref().map(|p| p.dimensions()),
+            from_file.picture.as_ref().map(|p| p.dimensions())
+        );
     }
 }
 

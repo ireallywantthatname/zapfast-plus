@@ -44,7 +44,10 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use std::task::Poll;
 
 use egui::ColorImage;
-use egui::load::{Bytes, BytesPoll, ImageLoadResult, ImageLoader, ImagePoll, LoadError, SizeHint};
+use egui::load::{
+    Bytes, BytesLoadResult, BytesLoader, BytesPoll, ImageLoadResult, ImageLoader, ImagePoll,
+    LoadError, SizeHint,
+};
 use image::{ImageDecoder, ImageFormat};
 
 /// The bound applied before a source is decoded: a per-side pixel cap and a
@@ -285,8 +288,161 @@ fn parse_scaled(uri: &str) -> Option<([u32; 2], &str)> {
 /// texture the backend takes.
 ///
 /// Call this in place of [`egui_extras::install_image_loaders`].
+type BytesAnswer = Poll<Result<Arc<[u8]>, String>>;
+
+#[derive(Clone)]
+struct BytesSlot {
+    request: u64,
+    answer: BytesAnswer,
+}
+
+type ProtectedReader = Arc<dyn Fn(&std::path::Path) -> std::io::Result<Vec<u8>> + Send + Sync>;
+
+struct ProtectedFileBytesLoader {
+    cache: Arc<Mutex<HashMap<String, BytesSlot>>>,
+    next_request: AtomicU64,
+    reader: ProtectedReader,
+}
+
+impl ProtectedFileBytesLoader {
+    const ID: &'static str = concat!(module_path!(), "::ProtectedFileBytesLoader");
+
+    fn new() -> Self {
+        Self::with_reader(Arc::new(crate::archive::once::read))
+    }
+
+    fn with_reader(reader: ProtectedReader) -> Self {
+        Self {
+            cache: Arc::new(Mutex::new(HashMap::new())),
+            next_request: AtomicU64::new(0),
+            reader,
+        }
+    }
+
+    fn locked(&self) -> MutexGuard<'_, HashMap<String, BytesSlot>> {
+        self.cache
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+    }
+}
+
+fn file_uri_path(uri: &str) -> Option<std::path::PathBuf> {
+    file_uri_path_for_platform(uri, cfg!(windows))
+}
+
+fn file_uri_path_for_platform(uri: &str, windows: bool) -> Option<std::path::PathBuf> {
+    let rest = uri.strip_prefix("file://")?;
+    if windows {
+        if let Some(stripped) = rest.strip_prefix('/') {
+            Some(std::path::PathBuf::from(stripped))
+        } else {
+            Some(std::path::PathBuf::from(format!("\\\\{rest}")))
+        }
+    } else {
+        Some(std::path::PathBuf::from(rest))
+    }
+}
+
+impl BytesLoader for ProtectedFileBytesLoader {
+    fn id(&self) -> &str {
+        Self::ID
+    }
+
+    fn load(&self, ctx: &egui::Context, uri: &str) -> BytesLoadResult {
+        let Some(path) = file_uri_path(uri).filter(|path| crate::archive::once::protected(path))
+        else {
+            return Err(LoadError::NotSupported);
+        };
+
+        let request = {
+            let mut cache = self.locked();
+            if let Some(slot) = cache.get(uri).cloned() {
+                return match slot.answer {
+                    Poll::Ready(Ok(bytes)) => Ok(BytesPoll::Ready {
+                        size: None,
+                        bytes: Bytes::Shared(bytes),
+                        mime: None,
+                    }),
+                    Poll::Ready(Err(err)) => Err(LoadError::Loading(err)),
+                    Poll::Pending => Ok(BytesPoll::Pending { size: None }),
+                };
+            }
+            let request = self.next_request.fetch_add(1, Ordering::Relaxed);
+            cache.insert(
+                uri.to_owned(),
+                BytesSlot {
+                    request,
+                    answer: Poll::Pending,
+                },
+            );
+            request
+        };
+
+        let ctx = ctx.clone();
+        let cache = Arc::clone(&self.cache);
+        let reader = Arc::clone(&self.reader);
+        let uri_owned = uri.to_owned();
+        std::thread::Builder::new()
+            .name("zapfast::once-read".into())
+            .spawn(move || {
+                let result = reader(&path)
+                    .map(Arc::<[u8]>::from)
+                    .map_err(|err| err.to_string());
+                let repaint = {
+                    let mut cache = cache.lock().unwrap_or_else(|poison| poison.into_inner());
+                    match cache.entry(uri_owned) {
+                        Entry::Occupied(mut entry) if entry.get().request == request => {
+                            entry.get_mut().answer = Poll::Ready(result);
+                            true
+                        }
+                        _ => false,
+                    }
+                };
+                if repaint {
+                    ctx.request_repaint();
+                }
+            })
+            .expect("failed to spawn protected file reader");
+
+        Ok(BytesPoll::Pending { size: None })
+    }
+
+    fn forget(&self, uri: &str) {
+        self.locked().remove(uri);
+    }
+
+    fn forget_all(&self) {
+        self.locked().clear();
+    }
+
+    fn byte_size(&self) -> usize {
+        self.locked()
+            .values()
+            .map(|slot| match &slot.answer {
+                Poll::Ready(Ok(bytes)) => bytes.len(),
+                Poll::Ready(Err(err)) => err.len(),
+                Poll::Pending => 0,
+            })
+            .sum()
+    }
+
+    fn has_pending(&self) -> bool {
+        self.locked().values().any(|slot| slot.answer.is_pending())
+    }
+}
+
 pub fn install(ctx: &egui::Context) {
+    install_with_protected_loader(ctx, ProtectedFileBytesLoader::new);
+}
+
+fn install_with_protected_loader(
+    ctx: &egui::Context,
+    make_protected: impl FnOnce() -> ProtectedFileBytesLoader,
+) {
     egui_extras::install_image_loaders(ctx);
+    if !ctx.is_loader_installed(ProtectedFileBytesLoader::ID) {
+        ctx.add_bytes_loader(Arc::new(make_protected()));
+    }
     if !ctx.is_loader_installed(BoundedImageLoader::ID) {
         ctx.add_image_loader(Arc::new(BoundedImageLoader::default()));
     }
@@ -1505,5 +1661,120 @@ mod tests {
             matches!(result, Err(LoadError::Loading(_))),
             "the bounded loader answers for the bomb"
         );
+    }
+
+    #[test]
+    fn file_uri_path_handles_unix_windows_and_non_file_uris() {
+        assert_eq!(
+            file_uri_path_for_platform("file:///cache/.zf-once-photo.jpg", false),
+            Some(std::path::PathBuf::from("/cache/.zf-once-photo.jpg"))
+        );
+        assert_eq!(
+            file_uri_path_for_platform("file:///C:/cache/.zf-once-photo.jpg", true),
+            Some(std::path::PathBuf::from("C:/cache/.zf-once-photo.jpg"))
+        );
+        assert_eq!(
+            file_uri_path_for_platform("file://server/share/.zf-once-photo.jpg", true),
+            Some(std::path::PathBuf::from(
+                "\\\\server/share/.zf-once-photo.jpg"
+            ))
+        );
+        assert_eq!(file_uri_path_for_platform("bytes://thumb-1", false), None);
+    }
+
+    #[test]
+    fn protected_view_once_photos_decode_through_scaled_and_full_uris() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(".zf-once-viewonce.png");
+        std::fs::write(&path, b"PK\x03\x04encrypted-zip-ciphertext").unwrap();
+        let png = encode_png(320, 160);
+        let reader_bytes = png.clone();
+        let ctx = egui::Context::default();
+        report(&ctx, LARGE as usize);
+        install_with_protected_loader(&ctx, move || {
+            ProtectedFileBytesLoader::with_reader(Arc::new(move |_| Ok(reader_bytes.clone())))
+        });
+
+        let scaled = scaled_uri(&path, egui::vec2(80.0, 80.0), 1.0);
+        let bubble = loaded(&ctx, &scaled);
+        assert_eq!(bubble.resolution(), [256, 128]);
+        assert_eq!(bubble.source_size(), egui::vec2(320.0, 160.0));
+
+        let file = crate::util::image_uri(&path);
+        let bytes_after_scaled: usize = ctx
+            .loaders()
+            .bytes
+            .lock()
+            .iter()
+            .filter(|loader| loader.id() == ProtectedFileBytesLoader::ID)
+            .map(|loader| loader.byte_size())
+            .sum();
+        assert_eq!(bytes_after_scaled, 0);
+
+        let full = loaded(&ctx, &file);
+        assert_eq!(full.resolution(), [320, 160]);
+        ctx.forget_image(&file);
+        let bytes_after_forget: usize = ctx
+            .loaders()
+            .bytes
+            .lock()
+            .iter()
+            .filter(|loader| loader.id() == ProtectedFileBytesLoader::ID)
+            .map(|loader| loader.byte_size())
+            .sum();
+        assert_eq!(bytes_after_forget, 0);
+    }
+
+    #[test]
+    fn protected_view_once_webp_and_plain_files_load_through_installed_stack() {
+        let dir = tempfile::tempdir().unwrap();
+        let webp_path = dir.path().join(".zf-once-sticker.webp");
+        std::fs::write(&webp_path, b"PK\x03\x04encrypted-zip-ciphertext").unwrap();
+        let plain_path = dir.path().join("normal.png");
+        std::fs::write(&plain_path, encode_png(48, 32)).unwrap();
+
+        let webp = animated_webp(64, 48);
+        let ctx = egui::Context::default();
+        report(&ctx, LARGE as usize);
+        install_with_protected_loader(&ctx, move || {
+            ProtectedFileBytesLoader::with_reader(Arc::new(move |_| Ok(webp.clone())))
+        });
+
+        let webp_image = loaded(&ctx, &crate::util::image_uri(&webp_path));
+        assert_eq!(webp_image.resolution(), [64, 48]);
+
+        let plain_image = loaded(&ctx, &crate::util::image_uri(&plain_path));
+        assert_eq!(plain_image.resolution(), [48, 32]);
+    }
+
+    #[test]
+    fn forgetting_a_pending_protected_read_drops_the_late_result() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(".zf-once-race.png");
+        let uri = crate::util::image_uri(&path);
+        let (started_tx, started_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let release_rx = Arc::new(Mutex::new(release_rx));
+        let loader = ProtectedFileBytesLoader::with_reader(Arc::new(move |_| {
+            let _ = started_tx.send(());
+            let _ = release_rx.lock().unwrap().recv();
+            Ok(vec![1, 2, 3, 4])
+        }));
+        let ctx = egui::Context::default();
+
+        assert!(matches!(
+            loader.load(&ctx, &uri),
+            Ok(BytesPoll::Pending { .. })
+        ));
+        started_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        loader.forget(&uri);
+        release_tx.send(()).unwrap();
+
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while loader.has_pending() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        std::thread::sleep(Duration::from_millis(20));
+        assert_eq!(loader.byte_size(), 0);
     }
 }
