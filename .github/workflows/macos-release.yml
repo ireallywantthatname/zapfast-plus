@@ -65,7 +65,7 @@ jobs:
         with:
           ruby-version: '4.0'
       - name: Install native packaging
-        run: gem install native-packages --version 0.11.0 --no-document
+        run: gem install native-packages --version 0.17.0 --no-document
 
       - name: App bundle
         run: |
@@ -103,7 +103,7 @@ jobs:
           lipo "$app/Contents/MacOS/zapfast" -verify_arch x86_64 arm64
 
       - name: Attest macOS package
-        uses: crmne/native-packages/.github/actions/attest@25a4214d2f203357c84b069f39de7c17c0be6253 # v0.11.0
+        uses: crmne/native-packages/.github/actions/attest@7291d6b20a6f94d31b12ef995ae524ce4a46b1af
         with:
           subject-path: dist/*.dmg
 
