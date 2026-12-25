@@ -9662,11 +9662,13 @@ impl App {
                 Some((chat.as_str(), quoting.as_ref()))
             }
             Action::SendPending { chat, .. } => Some((chat.as_str(), self.reply_to.as_ref())),
-            Action::SendGif(_) | Action::SendSticker(_) | Action::MakeSticker { send: true } => {
-                self.open_chat
-                    .as_deref()
-                    .map(|chat| (chat, self.reply_to.as_ref()))
-            }
+            Action::SendGif(_)
+            | Action::SendSticker(_)
+            | Action::SendCreatedSticker(_)
+            | Action::MakeSticker { send: true } => self
+                .open_chat
+                .as_deref()
+                .map(|chat| (chat, self.reply_to.as_ref())),
             _ => None,
         };
         if let Some((chat, Some(target))) = reply_send
@@ -9703,6 +9705,7 @@ impl App {
             }
             Action::SendGif(_)
             | Action::SendSticker(_)
+            | Action::SendCreatedSticker(_)
             | Action::StartRecording
             | Action::MakeSticker { send: true } => self.open_chat.as_deref(),
             _ => None,
@@ -12880,6 +12883,8 @@ impl App {
                         quoting,
                     });
                     self.dialog = None;
+                    self.follow_outgoing();
+                    self.refocus_composer(ctx);
                 }
             }
             Action::SendCreatedStickerToSelf(path) => {
@@ -37797,5 +37802,73 @@ mod app_lock_tests {
         assert!(app.file_preview_pending.contains_key(&toggle_photo_id));
         assert!(!app.file_preview_pending.contains_key(&loaded_photo_id));
         assert!(!app.file_preview_pending.contains_key(&pdf_id));
+    }
+
+    #[test]
+    fn send_created_sticker_enforces_blocklist_and_quote_guards() {
+        let ctx = egui::Context::default();
+        let mut app = unlocked_app();
+        let (backend, mut commands) = Backend::recording();
+        app.backend = backend;
+        let chat = "5511999990020@s.whatsapp.net";
+        let locked_group = "locked-group@g.us";
+        let mut group = Chat::new(locked_group.into(), "Secret".into());
+        group.locked = true;
+        app.chats.push(Chat::new(chat.into(), "Peer".into()));
+        app.chats.push(group);
+        app.open_chat = Some(chat.into());
+        app.dialog = Some(Dialog::StickerMaker);
+
+        app.blocklist.ids = Some([chat.into()].into());
+        app.apply(
+            Action::SendCreatedSticker(PathBuf::from("created.webp")),
+            &ctx,
+        );
+        assert!(commands.try_recv().is_err());
+        assert_eq!(app.dialog, Some(Dialog::StickerMaker));
+        assert!(
+            app.toasts
+                .iter()
+                .any(|t| t.kind == ToastKind::Error && t.message.contains("Unblock"))
+        );
+
+        app.blocklist.ids = None;
+        app.toasts.clear();
+        let unavailable_quote = crate::model::ReplyTarget {
+            id: "missing-msg".into(),
+            chat: Some(locked_group.into()),
+        };
+        app.reply_to = Some(unavailable_quote.clone());
+        app.apply(
+            Action::SendCreatedSticker(PathBuf::from("created.webp")),
+            &ctx,
+        );
+        assert!(commands.try_recv().is_err());
+        assert_eq!(app.dialog, Some(Dialog::StickerMaker));
+        assert_eq!(app.reply_to, Some(unavailable_quote));
+        assert!(app.toasts.iter().any(|t| t.kind == ToastKind::Error));
+
+        app.reply_to = None;
+        app.toasts.clear();
+        app.at_bottom = true;
+        app.scroll_to_bottom = false;
+        app.scroll_chats_to_top = false;
+        app.apply(
+            Action::SendCreatedSticker(PathBuf::from("created.webp")),
+            &ctx,
+        );
+        assert!(app.dialog.is_none());
+        assert!(app.scroll_to_bottom);
+        assert!(app.scroll_chats_to_top);
+        assert!(
+            std::iter::from_fn(|| commands.try_recv().ok()).any(|cmd| matches!(
+                cmd,
+                Command::SendSticker {
+                    chat: target,
+                    path,
+                    quoting: None,
+                } if target == chat && path == std::path::Path::new("created.webp")
+            ))
+        );
     }
 }
