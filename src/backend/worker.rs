@@ -3204,11 +3204,16 @@ struct ParsedChat {
     /// Whether the phone reports more available history.
     more_on_phone: Option<bool>,
     messages: Vec<ParsedMessage>,
-    revoked: Vec<String>,
+    revoked: Vec<HistoryRevoke>,
     poll_updates: Vec<HistoryPollUpdate>,
     reactions: Vec<HistoryReaction>,
     clips: Vec<HistoryClip>,
     pins: Vec<HistoryPin>,
+}
+
+struct HistoryRevoke {
+    id: String,
+    from_me: bool,
 }
 
 /// A motion photo's clip from history, filed for its photo.
@@ -3558,6 +3563,12 @@ impl Worker {
             self.drop_cached_media(&files);
         }
         revoked
+    }
+
+    fn block_revoke(&self, from_me: bool, old: Option<&Message>) -> bool {
+        self.gb.anti_delete_messages
+            && !from_me
+            && old.is_some_and(|old| !matches!(old.content, Content::Revoked))
     }
 
     /// [`confirmed_download`], and a file whose message was deleted or
@@ -7815,7 +7826,7 @@ impl Worker {
                     // A late answer to an edit or a delete for everyone sent
                     // from here must not replace what the phone did since.
                     self.edits.remove(&(chat.clone(), target.clone()));
-                    if self.gb.anti_delete_messages && !from_me && old.is_some() {
+                    if self.block_revoke(from_me, old.as_ref()) {
                         self.emit(Event::MessageRevokeBlocked {
                             chat: chat.clone(),
                             id: target.clone(),
@@ -9584,22 +9595,18 @@ impl Worker {
                 );
             }
             for revoked in chat.revoked {
-                let old = self.archive.message(&id, &revoked).ok().flatten();
-                if self.gb.anti_delete_messages
-                    && old
-                        .as_ref()
-                        .is_some_and(|old| !old.from_me && !matches!(old.content, Content::Revoked))
-                {
+                let old = self.archive.message(&id, &revoked.id).ok().flatten();
+                if self.block_revoke(revoked.from_me, old.as_ref()) {
                     self.emit(Event::MessageRevokeBlocked {
                         chat: id.clone(),
-                        id: revoked,
+                        id: revoked.id,
                     });
                     continue;
                 }
                 if old.as_ref().is_some_and(|old| old.content.listable()) {
                     media_changed_in.insert(id.clone());
                 }
-                self.revoke_here(&id, &revoked);
+                self.revoke_here(&id, &revoked.id);
             }
             for clip in chat.clips {
                 let sender = if clip.from_me {
@@ -10115,6 +10122,7 @@ impl Worker {
         let destination = match &command {
             Command::SendText { chat, .. }
             | Command::ReplyInteractive { chat, .. }
+            | Command::ReplyStatus { sender: chat, .. }
             | Command::SendVoice { chat, .. }
             | Command::SendVoiceWithEffect { chat, .. }
             | Command::SendFiles { chat, .. }
@@ -21378,7 +21386,10 @@ fn parse_conversation_with_options(
             if protocol.r#type == Some(wa::message::protocol_message::Type::REVOKE)
                 && let Some(target) = protocol.key.as_option().and_then(|key| key.id.clone())
             {
-                revoked.push(target);
+                revoked.push(HistoryRevoke {
+                    id: target,
+                    from_me,
+                });
             }
             continue;
         }
@@ -39191,7 +39202,7 @@ mod lottie_sticker_tests {
     #[test]
     fn history_sync_revokes_respect_anti_delete_messages_and_cached_media() {
         let chat = "5511999999999@s.whatsapp.net";
-        let make_history = |revoked: Vec<String>| ParsedHistory {
+        let make_history = |revoked: Vec<HistoryRevoke>| ParsedHistory {
             chats: vec![ParsedChat {
                 diagnostics: HistoryDiagnostics::default(),
                 id: chat.into(),
@@ -39245,7 +39256,13 @@ mod lottie_sticker_tests {
         worker.archive.insert_message(&msg, None).unwrap();
         events.try_iter().for_each(drop);
 
-        worker.apply_history(make_history(vec!["peer-img".into()]), false);
+        worker.apply_history(
+            make_history(vec![HistoryRevoke {
+                id: "peer-img".into(),
+                from_me: false,
+            }]),
+            false,
+        );
 
         let after_protected = worker.archive.message(chat, "peer-img").unwrap().unwrap();
         assert!(matches!(after_protected.content, Content::Image { .. }));
@@ -39256,7 +39273,13 @@ mod lottie_sticker_tests {
         )));
 
         worker.gb.anti_delete_messages = false;
-        worker.apply_history(make_history(vec!["peer-img".into()]), false);
+        worker.apply_history(
+            make_history(vec![HistoryRevoke {
+                id: "peer-img".into(),
+                from_me: false,
+            }]),
+            false,
+        );
 
         let after_revoked = worker.archive.message(chat, "peer-img").unwrap().unwrap();
         assert_eq!(after_revoked.content, Content::Revoked);
@@ -40345,6 +40368,247 @@ mod ghost_mode_tests {
                 .and_then(|v| v.jpeg_thumbnail.as_ref())
                 .is_none(),
             "archived view-once video must strip jpeg_thumbnail"
+        );
+    }
+
+    #[tokio::test]
+    async fn reply_status_is_refused_when_sender_is_blocked() {
+        let (mut worker, events, _commands, _wa) = super::receipt_tests::worker();
+        let peer = "15550002222@s.whatsapp.net";
+        let lid = "200000000000001@lid";
+        worker.learn_lid("200000000000001", "15550002222");
+        worker.blocklist.ids = Some([peer.into()].into());
+        events.try_iter().for_each(drop);
+
+        for sender in [peer, lid] {
+            worker
+                .handle_command(Command::ReplyStatus {
+                    sender: sender.into(),
+                    status_id: "status-1".into(),
+                    status_kind: crate::gb::StatusKind::Text,
+                    status_text: Some("hello status".into()),
+                    text: "reply".into(),
+                })
+                .await;
+            let emitted: Vec<_> = events.try_iter().collect();
+            assert!(matches!(
+                emitted.as_slice(),
+                [Event::Error(error)] if error == "Unblock this contact to send messages."
+            ));
+            assert!(worker.archive.messages(peer, None, 10).unwrap().is_empty());
+        }
+    }
+
+    #[test]
+    fn replayed_live_revoke_on_already_revoked_message_does_not_emit_revoke_blocked() {
+        let (mut worker, events, _commands, _wa) = super::receipt_tests::worker();
+        let group = "120363000000001@g.us";
+        let peer = "5511999999999@s.whatsapp.net";
+        let me = worker.me();
+        worker.archive.ensure_chat(group, "Group").unwrap();
+
+        let revoke_proto = |target: &str, target_from_me: bool| {
+            let mut msg = wa::Message::default();
+            let mut proto = wa::message::ProtocolMessage::default();
+            proto.r#type = Some(wa::message::protocol_message::Type::REVOKE);
+            let mut key = wa::MessageKey::default();
+            key.remote_jid = Some(group.into());
+            key.from_me = Some(target_from_me);
+            key.id = Some(target.into());
+            proto.key = MessageField::some(key);
+            msg.protocol_message = MessageField::some(proto);
+            Arc::new(msg)
+        };
+        let revoke_info = |id: &str, revoker: &str, from_me: bool, ts: i64| MessageInfo {
+            id: id.into(),
+            source: MessageSource {
+                chat: group.parse().unwrap(),
+                sender: revoker.parse().unwrap(),
+                is_from_me: from_me,
+                is_group: true,
+                ..Default::default()
+            },
+            timestamp: whatsapp_rust::wacore::time::from_secs(ts).unwrap(),
+            ..Default::default()
+        };
+
+        let peer_msg = crate::archive::tests::message(group, "m-revoked", 1_700_000_000, false);
+        worker.archive.insert_message(&peer_msg, None).unwrap();
+        worker.gb.anti_delete_messages = false;
+        worker.ingest(
+            &revoke_proto("m-revoked", false),
+            &revoke_info("rev-1", peer, false, 1_700_000_010),
+        );
+        assert_eq!(
+            worker
+                .archive
+                .message(group, "m-revoked")
+                .unwrap()
+                .unwrap()
+                .content,
+            Content::Revoked
+        );
+
+        events.try_iter().for_each(drop);
+        worker.gb.anti_delete_messages = true;
+        worker.ingest(
+            &revoke_proto("m-revoked", false),
+            &revoke_info("rev-2", peer, false, 1_700_000_020),
+        );
+        assert!(
+            !events
+                .try_iter()
+                .any(|event| matches!(event, Event::MessageRevokeBlocked { .. }))
+        );
+        assert_eq!(
+            worker
+                .archive
+                .message(group, "m-revoked")
+                .unwrap()
+                .unwrap()
+                .content,
+            Content::Revoked
+        );
+
+        let own_msg = crate::archive::tests::message(group, "m-own", 1_700_000_030, true);
+        let member_msg = crate::archive::tests::message(group, "m-member", 1_700_000_040, false);
+        worker.archive.insert_message(&own_msg, None).unwrap();
+        worker.archive.insert_message(&member_msg, None).unwrap();
+        events.try_iter().for_each(drop);
+
+        worker.ingest(
+            &revoke_proto("m-own", true),
+            &revoke_info("rev-admin", peer, false, 1_700_000_050),
+        );
+        assert_ne!(
+            worker
+                .archive
+                .message(group, "m-own")
+                .unwrap()
+                .unwrap()
+                .content,
+            Content::Revoked
+        );
+        assert!(events.try_iter().any(|event| matches!(
+            event,
+            Event::MessageRevokeBlocked { chat, id } if chat == group && id == "m-own"
+        )));
+
+        worker.ingest(
+            &revoke_proto("m-member", false),
+            &revoke_info("rev-me", &me, true, 1_700_000_060),
+        );
+        assert_eq!(
+            worker
+                .archive
+                .message(group, "m-member")
+                .unwrap()
+                .unwrap()
+                .content,
+            Content::Revoked
+        );
+        assert!(
+            !events
+                .try_iter()
+                .any(|event| matches!(event, Event::MessageRevokeBlocked { .. }))
+        );
+    }
+
+    #[test]
+    fn history_sync_revokes_align_from_me_and_already_revoked_with_live_ingest() {
+        let (mut worker, events, _commands, _wa) = super::receipt_tests::worker();
+        let group = "120363000000001@g.us";
+        worker.archive.ensure_chat(group, "Group").unwrap();
+        worker.gb.anti_delete_messages = true;
+
+        let own_msg = crate::archive::tests::message(group, "h-own", 1_700_000_010, true);
+        let member_msg = crate::archive::tests::message(group, "h-member", 1_700_000_020, false);
+        let mut revoked_msg =
+            crate::archive::tests::message(group, "h-revoked", 1_700_000_030, false);
+        revoked_msg.content = Content::Revoked;
+        worker.archive.insert_message(&own_msg, None).unwrap();
+        worker.archive.insert_message(&member_msg, None).unwrap();
+        worker.archive.insert_message(&revoked_msg, None).unwrap();
+        events.try_iter().for_each(drop);
+
+        let revoke_entry = |id: &str, revoker_from_me: bool, target: &str, target_from_me: bool| {
+            let mut protocol = wa::message::ProtocolMessage::default();
+            protocol.r#type = Some(wa::message::protocol_message::Type::REVOKE);
+            let mut target_key = wa::MessageKey::default();
+            target_key.remote_jid = Some(group.into());
+            target_key.from_me = Some(target_from_me);
+            target_key.id = Some(target.into());
+            protocol.key = MessageField::some(target_key);
+            let mut msg = wa::Message::default();
+            msg.protocol_message = MessageField::some(protocol);
+
+            let mut outer_key = wa::MessageKey::default();
+            outer_key.remote_jid = Some(group.into());
+            outer_key.from_me = Some(revoker_from_me);
+            outer_key.id = Some(id.into());
+
+            let mut info = wa::WebMessageInfo::default();
+            info.key = MessageField::some(outer_key);
+            info.message = MessageField::some(msg);
+            info.message_timestamp = Some(1_700_000_100);
+
+            let mut entry = wa::HistorySyncMsg::default();
+            entry.message = MessageField::some(info);
+            entry
+        };
+
+        let mut conversation = wa::Conversation::default();
+        conversation.id = group.into();
+        conversation.messages = vec![
+            revoke_entry("hr-1", false, "h-own", true),
+            revoke_entry("hr-2", true, "h-member", false),
+            revoke_entry("hr-3", false, "h-revoked", false),
+        ];
+        let parsed = parse_conversation(conversation);
+        worker.apply_history(
+            ParsedHistory {
+                chats: vec![parsed],
+                push_names: Vec::new(),
+                lids: Vec::new(),
+                stickers: Vec::new(),
+            },
+            false,
+        );
+
+        let blocked: Vec<_> = events
+            .try_iter()
+            .filter_map(|event| match event {
+                Event::MessageRevokeBlocked { chat, id } => Some((chat, id)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(blocked, vec![(group.to_owned(), "h-own".to_owned())]);
+        assert_ne!(
+            worker
+                .archive
+                .message(group, "h-own")
+                .unwrap()
+                .unwrap()
+                .content,
+            Content::Revoked
+        );
+        assert_eq!(
+            worker
+                .archive
+                .message(group, "h-member")
+                .unwrap()
+                .unwrap()
+                .content,
+            Content::Revoked
+        );
+        assert_eq!(
+            worker
+                .archive
+                .message(group, "h-revoked")
+                .unwrap()
+                .unwrap()
+                .content,
+            Content::Revoked
         );
     }
 }
