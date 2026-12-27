@@ -1,4 +1,4 @@
-//! UI for all 30 GBWhatsApp-inspired settings, dialogs, status viewer, and banners.
+//! UI for all 30 GBWhatsApp-inspired settings, dialogs, and banners.
 
 use egui::{Align, CornerRadius, Frame, Layout, Margin, Stroke, Vec2, vec2};
 
@@ -1535,7 +1535,7 @@ fn media_status_section(app: &App) -> Section {
     let watched_desc = if watched_status_count == 0 {
         gettext(
             locale,
-            "Notify when any contact publishes a new Status update (use the bell icon in Statuses to watch specific contacts).",
+            "Notify when any contact publishes a new Status update (use the bell icon in Updates to watch specific contacts).",
         )
         .into_owned()
     } else {

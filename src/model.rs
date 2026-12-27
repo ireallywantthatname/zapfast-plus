@@ -3858,11 +3858,16 @@ pub enum Action {
     ShowNewCall(bool),
     /// Opens one poster's statuses in the Updates page's viewer.
     OpenStatusSender(ChatId),
+    OpenStatusAt {
+        sender: ChatId,
+        index: usize,
+    },
     /// Closes the status viewer.
     CloseStatusViewer,
     /// Steps through the open poster's statuses.
     NextStatus,
     PreviousStatus,
+    SelectStatus(usize),
     /// Opens the status composer, or closes it.
     ComposeStatus,
     /// Posts the composer's text status on its background.
