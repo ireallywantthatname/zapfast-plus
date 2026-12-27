@@ -148,7 +148,6 @@ fn list_pane_only(app: &App) -> bool {
         Page::Chats => app.current_chat().is_none(),
         Page::Calls => app.current_chat().is_none() || !app.call_picked(),
         Page::Updates => app.status_viewer.is_none() && !app.status_composing,
-        Page::Status => false,
         Page::Communities => app.current_chat().is_none() && app.selected_community.is_none(),
         Page::Settings | Page::Wallpaper => false,
     }
@@ -184,9 +183,7 @@ fn main_view(app: &mut App, ui: &mut egui::Ui, list_only: bool) {
     if macos_title_strip(app, ui.ctx()) {
         title_strip(app, ui);
     }
-    if app.page == Page::Status {
-        rail::show(app, ui, false);
-    } else if !narrow(ui.ctx()) && !crowded {
+    if !narrow(ui.ctx()) && !crowded {
         rail::show(app, ui, !full_list);
         if full_list {
             chats::show(app, ui);
@@ -205,7 +202,6 @@ fn main_view(app: &mut App, ui: &mut egui::Ui, list_only: bool) {
                 egui::Rect::from_min_size(top.min, vec2(top.width(), theme::TOP_BAR_HEIGHT)),
             );
             match app.page {
-                Page::Status => gb::show_statuses(app, ui),
                 Page::Settings => settings::show(app, ui),
                 Page::Chats => conversation::show(app, ui),
                 // The open chat stays beside the call history.

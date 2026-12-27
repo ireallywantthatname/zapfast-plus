@@ -3978,19 +3978,18 @@ mod tests {
     fn status_scrollbar_aligns_with_chats() {
         let (_directory, mut app, ids, ctx) = rail_app(32);
         app.settings.sidebar_width = 400.0;
+        let now = crate::util::now();
         for id in ids {
-            app.gb.statuses.push(crate::gb::StatusEntry {
+            app.statuses.push(crate::model::StatusUpdate {
                 id: id.clone(),
                 sender: id,
                 sender_name: None,
-                timestamp: crate::util::now(),
-                kind: crate::gb::StatusKind::Text,
-                text: None,
-                media_path: None,
-                mime: None,
-                deleted_by_sender: false,
+                timestamp: now,
+                from_me: false,
+                content: crate::model::Content::text("hello"),
+                background: None,
                 viewed: false,
-                viewers: Vec::new(),
+                download_failed: false,
             });
         }
         let mut render = |page, key: &str| {
@@ -4007,7 +4006,7 @@ mod tests {
                 .unwrap()
         };
         let chats = render(Page::Chats, "chat-scroll-rect");
-        let status = render(Page::Status, "status-scroll-rect");
+        let status = render(Page::Updates, "status-scroll-rect");
         assert_eq!(status.right_bottom(), chats.right_bottom());
         assert_eq!(status.width(), chats.width());
     }

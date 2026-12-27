@@ -3494,6 +3494,70 @@ impl App {
             .is_some_and(|(chat, _)| self.open_chat.as_deref() == Some(chat.as_str()))
     }
 
+    fn reset_status_player_state(&mut self) {
+        self.gb.status_story_started = None;
+        self.gb.status_story_paused = false;
+        self.gb.status_viewers_open = false;
+        self.gb.status_reply_draft.clear();
+    }
+
+    fn advance_status_story(&mut self) {
+        let groups = crate::ui::updates::grouped(&self.statuses);
+        let Some(sender) = self.status_viewer.as_deref() else {
+            return;
+        };
+        let Some(group_idx) = groups.iter().position(|g| g.sender == sender) else {
+            self.status_viewer = None;
+            self.reset_status_player_state();
+            return;
+        };
+        let run_len = groups[group_idx].statuses.len();
+        if self.status_index + 1 < run_len {
+            self.status_index += 1;
+        } else if let Some(next_group) = groups.get(group_idx + 1) {
+            self.status_viewer = Some(next_group.sender.clone());
+            self.status_index = 0;
+        } else {
+            self.status_viewer = None;
+            self.status_index = 0;
+        }
+        self.reset_status_player_state();
+    }
+
+    fn status_entry_for_save(&self, status_id: &str) -> Option<crate::gb::StatusEntry> {
+        let gb_entry = self.gb.statuses.iter().find(|s| s.id == status_id);
+        if let Some(entry) = gb_entry
+            && entry.media_path.as_ref().is_some_and(|path| path.exists())
+        {
+            return Some(entry.clone());
+        }
+        if let Some(status) = self.statuses.iter().find(|s| s.id == status_id)
+            && let Some(media) = status.content.media()
+            && let Some(path) = media.path.as_ref().filter(|path| path.exists())
+        {
+            let mut entry = gb_entry.cloned().unwrap_or_else(|| crate::gb::StatusEntry {
+                id: status.id.clone(),
+                sender: status.sender.clone(),
+                sender_name: status.sender_name.clone(),
+                timestamp: status.timestamp,
+                kind: match status.content {
+                    Content::Video { .. } => crate::gb::StatusKind::Video,
+                    Content::Image { .. } => crate::gb::StatusKind::Image,
+                    _ => crate::gb::StatusKind::Text,
+                },
+                text: None,
+                media_path: None,
+                mime: Some(media.mime.clone()),
+                deleted_by_sender: false,
+                viewed: status.viewed,
+                viewers: Vec::new(),
+            });
+            entry.media_path = Some(path.clone());
+            return Some(entry);
+        }
+        gb_entry.cloned()
+    }
+
     /// The run of statuses the viewer shows, oldest first, if any.
     fn shown_run(&self) -> Option<Vec<crate::model::StatusUpdate>> {
         let sender = self.status_viewer.as_ref()?;
@@ -6623,6 +6687,8 @@ impl App {
                     Ok(parts) => {
                         self.gb.status_publish_text.clear();
                         self.gb.status_publish_caption.clear();
+                        self.clear_status_draft();
+                        self.status_composing = false;
                         self.toast(format!("Status published ({parts} part(s))"));
                     }
                     Err(err) => self.toast_error(format!("Status publish failed: {err}")),
@@ -9728,20 +9794,33 @@ impl App {
                 self.check_contact_blocked(chat, manual);
             }
             Action::OpenStatus(id) => {
-                self.apply(Action::Open(Page::Status), ctx);
-                self.gb.status_selected = Some(id);
+                self.apply(Action::Open(Page::Updates), ctx);
+                let located = crate::ui::updates::grouped(&self.statuses)
+                    .into_iter()
+                    .find_map(|group| {
+                        group
+                            .statuses
+                            .iter()
+                            .position(|status| status.id == id)
+                            .map(|index| (group.sender, index))
+                    })
+                    .or_else(|| {
+                        self.gb
+                            .statuses
+                            .iter()
+                            .find(|entry| entry.id == id)
+                            .map(|entry| (entry.sender.clone(), 0))
+                    });
+                if let Some((sender, index)) = located {
+                    self.status_composing = false;
+                    self.status_viewer = Some(sender);
+                    self.status_index = index;
+                    self.reset_status_player_state();
+                }
             }
             Action::Open(page) => {
-                if self.page == Page::Status && page != Page::Status {
-                    self.video.stop();
-                    self.gb.status_video_started = None;
-                    self.gb.status_video_failed = None;
-                    self.gb.status_selected = None;
-                    self.gb.status_reply_draft.clear();
-                }
-                if page == Page::Status {
-                    self.backend.send(Command::LoadStatuses);
-                    self.show_starred = false;
+                if self.page == Page::Updates && page != Page::Updates {
+                    self.reset_status_player_state();
                 }
                 let opens_chats = page == Page::Chats;
                 // Privacy can change on the phone at any time, and nothing
@@ -9772,6 +9851,7 @@ impl App {
                     if self.page != Page::Updates {
                         self.status_viewer = None;
                         self.status_composing = false;
+                        self.reset_status_player_state();
                     }
                     self.show_starred = false;
                 }
@@ -9875,26 +9955,30 @@ impl App {
                 self.status_composing = false;
                 self.status_viewer = Some(sender);
                 self.status_index = 0;
+                self.reset_status_player_state();
             }
-            Action::CloseStatusViewer => self.status_viewer = None,
+            Action::CloseStatusViewer => {
+                self.status_viewer = None;
+                self.reset_status_player_state();
+            }
             Action::NextStatus => {
                 let last = self.shown_run().map_or(0, |run| run.len() - 1);
                 self.status_index = (self.status_index + 1).min(last);
+                self.reset_status_player_state();
             }
             Action::PreviousStatus => {
                 self.status_index = self.status_index.saturating_sub(1);
+                self.reset_status_player_state();
             }
             Action::ComposeStatus => {
                 self.status_composing = !self.status_composing;
-                // A picture still being picked belongs to the composition
-                // that asked for it.
                 self.status_pick_token += 1;
                 if self.status_composing {
                     self.status_viewer = None;
                     self.status_posting = None;
                     self.clear_status_draft();
+                    self.reset_status_player_state();
                 } else {
-                    // A late answer to a post must not clear a newer draft.
                     self.status_posting = None;
                 }
             }
@@ -9916,14 +10000,39 @@ impl App {
                 self.backend.send(Command::PickStatusImage { token });
             }
             Action::PostStatusImage { path, caption } => {
-                self.status_attempt += 1;
-                let attempt = self.status_attempt;
-                self.status_posting = Some((attempt, self.status_draft()));
-                self.backend.send(Command::SendStatusImage {
-                    attempt,
-                    path,
-                    caption,
-                });
+                let audience = self.gb.status_audience();
+                if audience.mode != crate::gb::StatusAudienceMode::Default {
+                    if audience.mode == crate::gb::StatusAudienceMode::OnlyShareWith
+                        && audience.jids.is_empty()
+                    {
+                        self.toast_error(
+                            crate::i18n::gettext(
+                                self.locale,
+                                "Select at least one contact who can see this status.",
+                            )
+                            .into_owned(),
+                        );
+                    } else {
+                        self.gb.status_publish_busy = true;
+                        self.gb.status_publish_progress = None;
+                        self.backend.send(Command::PublishStatusMedia {
+                            path,
+                            caption,
+                            hd: self.gb.status_publish_hd,
+                            segment_secs: self.gb.status_publish_seg_secs,
+                            audience,
+                        });
+                    }
+                } else {
+                    self.status_attempt += 1;
+                    let attempt = self.status_attempt;
+                    self.status_posting = Some((attempt, self.status_draft()));
+                    self.backend.send(Command::SendStatusImage {
+                        attempt,
+                        path,
+                        caption,
+                    });
+                }
             }
             Action::RetryStatusMedia { id } => {
                 self.status_videos_asked.insert(id.clone());
@@ -9935,9 +10044,6 @@ impl App {
                 }
             }
             Action::MarkStatusViewed { id, sender } => {
-                // Only a post the person sees counts as seen: not one in a
-                // hidden account, a hidden or unfocused window, or behind the
-                // composer.
                 let seen = self.status_viewer_seen();
                 if let Some(status) = self
                     .statuses
@@ -9945,6 +10051,12 @@ impl App {
                     .find(|status| seen && status.id == id && !status.viewed)
                 {
                     status.viewed = true;
+                    if let Some(entry) = self.gb.statuses.iter_mut().find(|entry| entry.id == id)
+                        && !entry.viewed
+                    {
+                        entry.viewed = true;
+                        self.save_gb_statuses();
+                    }
                     let cfg = self.settings.gb.worker_config();
                     let receipts = self.account().settings.send_read_receipts
                         && !cfg.hide_status_view_for(&sender)
@@ -11460,7 +11572,7 @@ impl App {
                 });
             }
             Action::GbSaveStatus(status_id) => {
-                if let Some(entry) = self.gb.statuses.iter().find(|s| s.id == status_id).cloned() {
+                if let Some(entry) = self.status_entry_for_save(&status_id) {
                     let dest_dir =
                         crate::gb::resolve_downloads_dir(self.settings.download_folder.as_deref());
                     let tx = self.gb.ensure_bg_channel();
@@ -11524,9 +11636,26 @@ impl App {
             } => {
                 let trimmed = text.trim().to_owned();
                 if !trimmed.is_empty() {
-                    let entry = self.gb.statuses.iter().find(|s| s.id == status_id);
-                    let status_kind = entry.map_or(crate::gb::StatusKind::Text, |s| s.kind);
-                    let status_text = entry.and_then(|s| s.text.clone());
+                    let (status_kind, status_text) = if let Some(entry) =
+                        self.gb.statuses.iter().find(|s| s.id == status_id)
+                    {
+                        (entry.kind, entry.text.clone())
+                    } else if let Some(status) = self.statuses.iter().find(|s| s.id == status_id) {
+                        match &status.content {
+                            Content::Image { caption, .. } => {
+                                (crate::gb::StatusKind::Image, caption.clone())
+                            }
+                            Content::Video { caption, .. } => {
+                                (crate::gb::StatusKind::Video, caption.clone())
+                            }
+                            Content::Text { text, .. } => {
+                                (crate::gb::StatusKind::Text, Some(text.clone()))
+                            }
+                            _ => (crate::gb::StatusKind::Text, None),
+                        }
+                    } else {
+                        (crate::gb::StatusKind::Text, None)
+                    };
                     self.backend.send(Command::ReplyStatus {
                         sender,
                         status_id,
@@ -11953,7 +12082,7 @@ impl App {
                 self.mark_settings_dirty();
                 self.sync_gb_to_workers();
             }
-            Action::GbPublishStatusText { text } => {
+            Action::GbPublishStatusText { text, background } => {
                 let trimmed = text.trim().to_owned();
                 let audience = self.gb.status_audience();
                 if trimmed.is_empty() {
@@ -11976,7 +12105,7 @@ impl App {
                     self.gb.status_publish_progress = None;
                     self.backend.send(Command::PublishStatusText {
                         text: trimmed,
-                        background_argb: None,
+                        background_argb: background,
                         audience,
                     });
                 }
@@ -15237,14 +15366,8 @@ impl App {
                 self.video.stop();
             }
         }
-        let updates_status_video =
+        let status_video =
             self.video_status.is_some() && self.video.message() == self.video_status.as_deref();
-        let gb_status_video = self.page == Page::Status
-            && self
-                .video
-                .message()
-                .is_some_and(|message| message.starts_with("status-video-"));
-        let status_video = updates_status_video || gb_status_video;
         let pending_video = !self.pending.is_empty()
             && self
                 .video
@@ -15277,9 +15400,7 @@ impl App {
         let active_msg = self.video.message().map(str::to_owned);
         match self.video.poll(ctx) {
             Some(crate::video::Notice::Unsupported(path)) => {
-                if gb_status_video {
-                    self.gb.status_video_failed = active_msg;
-                } else if active_msg.as_deref().is_some_and(|msg| {
+                if active_msg.as_deref().is_some_and(|msg| {
                     self.gb
                         .active_strict_view_once
                         .as_ref()
@@ -15313,6 +15434,12 @@ impl App {
                     .cloned()
                 {
                     self.consume_strict_view_once(chat, msg, Some(ctx));
+                } else if self.showing_status(&finished_msg)
+                    && !self.gb.status_story_paused
+                    && !self.gb.status_viewers_open
+                    && self.gb.status_reply_draft.is_empty()
+                {
+                    self.advance_status_story();
                 }
             }
             None => {}
@@ -35534,14 +35661,14 @@ mod tests {
     }
 
     #[test]
-    fn page_status_fetches_undownloaded_video_once_on_demand() {
+    fn updates_viewer_fetches_undownloaded_video_once_on_demand() {
         let mut app = app();
         let (backend, mut commands) = Backend::recording();
         app.backend = backend;
         let ctx = egui::Context::default();
         app.attach(&ctx);
         let now = crate::util::now();
-        app.page = Page::Status;
+        app.page = Page::Updates;
         app.statuses_loaded = true;
         app.statuses = vec![crate::model::StatusUpdate {
             id: "st-vid".into(),
@@ -35569,20 +35696,8 @@ mod tests {
             viewed: false,
             download_failed: false,
         }];
-        app.gb.upsert_status(crate::gb::StatusEntry {
-            id: "st-vid".into(),
-            sender: "1@s.whatsapp.net".into(),
-            sender_name: Some("Ada".into()),
-            timestamp: now,
-            kind: crate::gb::StatusKind::Video,
-            text: None,
-            media_path: None,
-            mime: Some("video/mp4".into()),
-            deleted_by_sender: false,
-            viewed: false,
-            viewers: Vec::new(),
-        });
-        app.gb.status_selected = Some("st-vid".into());
+        app.status_viewer = Some("1@s.whatsapp.net".into());
+        app.status_index = 0;
 
         for _ in 0..2 {
             let input = egui::RawInput {
@@ -35592,7 +35707,7 @@ mod tests {
                 )),
                 ..Default::default()
             };
-            let mut output = ctx.run_ui(input, |ui| crate::ui::gb::show_statuses(&mut app, ui));
+            let mut output = ctx.run_ui(input, |ui| crate::ui::updates::show(&mut app, ui));
             output.textures_delta.clear();
             app.apply_actions(&ctx);
         }
@@ -36137,47 +36252,13 @@ mod name_tests {
     }
 
     #[test]
-    fn tick_video_separates_page_status_and_page_updates_unsupported() {
+    fn tick_video_handles_unsupported_status_video_on_updates() {
         let mut app = app();
         let ctx = egui::Context::default();
-        let sample = concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/tests/fixtures/video/sample.mp4"
-        );
-        app.page = Page::Status;
-        app.open_chat = Some("2@s.whatsapp.net".into());
-        let bubble = app.video.side();
-        app.video
-            .toggle("status-video-st1", std::path::Path::new(sample));
-        app.tick_video(&ctx);
-        assert_eq!(app.video.message(), Some("status-video-st1"));
-        assert!(app.video.side() > bubble);
-
         let dir = tempfile::tempdir().unwrap();
         let bad_path = dir.path().join("broken.mp4");
         std::fs::write(&bad_path, b"not a video").unwrap();
-        app.video.stop();
-        app.gb.status_video_failed = None;
-        app.actions.clear();
-        app.video.toggle("status-video-bad", &bad_path);
-        let started = std::time::Instant::now();
-        while app.video.message().is_some() {
-            assert!(started.elapsed() < Duration::from_secs(5));
-            app.tick_video(&ctx);
-            std::thread::sleep(Duration::from_millis(10));
-        }
-        assert_eq!(
-            app.gb.status_video_failed.as_deref(),
-            Some("status-video-bad")
-        );
-        assert!(
-            !app.actions
-                .iter()
-                .any(|action| matches!(action, Action::OpenFile(_)))
-        );
-
         app.page = Page::Updates;
-        app.gb.status_video_failed = None;
         app.actions.clear();
         let bad_str = bad_path.to_string_lossy().into_owned();
         app.statuses = vec![video_status("st-upd", Some(&bad_str))];
@@ -36195,7 +36276,6 @@ mod name_tests {
             app.tick_video(&ctx);
             std::thread::sleep(Duration::from_millis(10));
         }
-        assert_eq!(app.gb.status_video_failed, None);
         assert!(
             app.actions
                 .iter()
@@ -37380,8 +37460,183 @@ mod app_lock_tests {
         );
         app.handle_notification_opens();
         app.apply_actions(&ctx);
-        assert_eq!(app.page, Page::Status);
-        assert_eq!(app.gb.status_selected.as_deref(), Some("st-99"));
+        assert_eq!(app.page, Page::Updates);
+        assert_eq!(app.status_viewer.as_deref(), Some(CHAT));
+        assert_eq!(app.status_index, 0);
+    }
+
+    #[test]
+    fn status_notification_click_opens_exact_index_on_updates_and_settings_button_opens_updates() {
+        let mut app = unlocked_app();
+        let ctx = egui::Context::default();
+        app.attach(&ctx);
+        let now = crate::util::now();
+        app.statuses = vec![
+            crate::model::StatusUpdate {
+                id: "st-1".into(),
+                sender: CHAT.into(),
+                sender_name: Some("Ada".into()),
+                timestamp: now - 120,
+                from_me: false,
+                content: Content::text("first"),
+                background: None,
+                viewed: true,
+                download_failed: false,
+            },
+            crate::model::StatusUpdate {
+                id: "st-2".into(),
+                sender: CHAT.into(),
+                sender_name: Some("Ada".into()),
+                timestamp: now - 60,
+                from_me: false,
+                content: Content::text("second"),
+                background: None,
+                viewed: false,
+                download_failed: false,
+            },
+        ];
+
+        app.notification_opens.lock().unwrap().push(
+            crate::notify::NotificationTarget::status(
+                crate::model::AccountId::first(),
+                CHAT,
+                "st-2",
+            )
+            .into(),
+        );
+        app.handle_notification_opens();
+        app.apply_actions(&ctx);
+        assert_eq!(app.page, Page::Updates);
+        assert_eq!(app.status_viewer.as_deref(), Some(CHAT));
+        assert_eq!(app.status_index, 1);
+
+        app.gb.status_story_started = Some(std::time::Instant::now());
+        app.gb.status_story_paused = true;
+        app.gb.status_viewers_open = true;
+        app.gb.status_reply_draft = "draft".into();
+        app.apply(Action::CloseStatusViewer, &ctx);
+        assert!(app.status_viewer.is_none());
+        assert!(app.gb.status_story_started.is_none());
+        assert!(!app.gb.status_story_paused);
+        assert!(!app.gb.status_viewers_open);
+        assert!(app.gb.status_reply_draft.is_empty());
+
+        app.page = Page::Settings;
+        app.settings_search = "Captured statuses".into();
+        let render_settings = |app: &mut App, events: Vec<egui::Event>| {
+            let mut output = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(1000.0, 700.0),
+                    )),
+                    events,
+                    ..Default::default()
+                },
+                |ui| crate::ui::settings::show(app, ui),
+            );
+            output.textures_delta.clear();
+            fn walk(shape: &egui::Shape, out: &mut Vec<(String, egui::Rect)>) {
+                match shape {
+                    egui::Shape::Text(text) => out.push((
+                        text.galley.text().to_owned(),
+                        text.galley.rect.translate(text.pos.to_vec2()),
+                    )),
+                    egui::Shape::Vec(shapes) => shapes.iter().for_each(|s| walk(s, out)),
+                    _ => {}
+                }
+            }
+            let mut texts = Vec::new();
+            for clipped in &output.shapes {
+                walk(&clipped.shape, &mut texts);
+            }
+            texts
+        };
+        let drawn = render_settings(&mut app, Vec::new());
+        assert!(
+            drawn
+                .iter()
+                .any(|(text, _)| text.contains("2 status(es) saved locally"))
+        );
+        let btn_pos = drawn
+            .iter()
+            .find(|(text, _)| text == "Open statuses…")
+            .map(|(_, rect)| rect.center())
+            .expect("Open statuses button");
+        app.actions.clear();
+        for pressed in [true, false] {
+            render_settings(
+                &mut app,
+                vec![
+                    egui::Event::PointerMoved(btn_pos),
+                    egui::Event::PointerButton {
+                        pos: btn_pos,
+                        button: egui::PointerButton::Primary,
+                        pressed,
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                ],
+            );
+        }
+        assert!(
+            app.actions
+                .iter()
+                .any(|action| matches!(action, Action::Open(Page::Updates)))
+        );
+    }
+
+    #[test]
+    fn gb_save_status_works_from_app_statuses_without_gb_entry() {
+        let mut app = unlocked_app();
+        let ctx = egui::Context::default();
+        let src_dir = tempfile::tempdir().unwrap();
+        let dst_dir = tempfile::tempdir().unwrap();
+        let photo_path = src_dir.path().join("story.jpg");
+        std::fs::write(&photo_path, b"fake-jpeg-payload").unwrap();
+
+        let now = crate::util::now();
+        app.settings.download_folder = Some(dst_dir.path().to_path_buf());
+        app.gb.statuses.clear();
+        app.statuses = vec![crate::model::StatusUpdate {
+            id: "st-archive-only".into(),
+            sender: CHAT.into(),
+            sender_name: Some("Ada".into()),
+            timestamp: now - 10,
+            from_me: false,
+            content: Content::Image {
+                caption: None,
+                media: crate::model::Media {
+                    mime: "image/jpeg".into(),
+                    size: 17,
+                    width: Some(100),
+                    height: Some(100),
+                    album: None,
+                    path: Some(photo_path),
+                    state: Default::default(),
+                    view_once: false,
+                },
+                motion: None,
+            },
+            background: None,
+            viewed: true,
+            download_failed: false,
+        }];
+
+        app.apply(Action::GbSaveStatus("st-archive-only".into()), &ctx);
+        let started = std::time::Instant::now();
+        let saved = loop {
+            let found = std::fs::read_dir(dst_dir.path())
+                .unwrap()
+                .filter_map(Result::ok)
+                .map(|entry| entry.path())
+                .find(|path| path.extension().and_then(|e| e.to_str()) == Some("jpg"));
+            if let Some(path) = found {
+                break path;
+            }
+            assert!(started.elapsed() < Duration::from_secs(3));
+            std::thread::sleep(Duration::from_millis(10));
+        };
+        assert_eq!(std::fs::read(saved).unwrap(), b"fake-jpeg-payload");
     }
 
     #[test]

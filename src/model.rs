@@ -2496,11 +2496,8 @@ impl Contact {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Page {
     Chats,
-    /// Every call of the account, newest first.
     Calls,
     Updates,
-    Status,
-    /// WhatsApp Communities and their linked subgroups.
     Communities,
     Settings,
     Wallpaper,
@@ -4897,6 +4894,7 @@ pub enum Action {
     /// Publishes a text WhatsApp Status update (`status@broadcast`).
     GbPublishStatusText {
         text: String,
+        background: Option<u32>,
     },
     /// Picks an image or video file and publishes it as a Status update (modules 30 & 31).
     GbPickStatusMedia {

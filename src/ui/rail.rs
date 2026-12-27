@@ -113,7 +113,7 @@ impl Destination {
         match self {
             Self::Chats => chats && !app.show_archived && !app.locked_folder_open(),
             Self::Calls => app.page == Page::Calls,
-            Self::Updates => matches!(app.page, Page::Updates | Page::Status),
+            Self::Updates => app.page == Page::Updates,
             Self::Communities => app.page == Page::Communities,
             Self::AllUnread => every,
             Self::Starred => app.page == Page::Chats && app.show_starred && !every,
@@ -727,8 +727,6 @@ mod tests {
         app.page = Page::Updates;
         assert_eq!(lit(&app), [Destination::Updates]);
         assert!(Destination::Updates.actions(&app).is_empty());
-        app.page = Page::Status;
-        assert_eq!(lit(&app), [Destination::Updates]);
         app.page = Page::Communities;
         assert_eq!(lit(&app), [Destination::Communities]);
         app.page = Page::Wallpaper;
