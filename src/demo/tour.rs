@@ -1746,44 +1746,12 @@ mod tests {
         for _ in 0..3 {
             frame(&mut app, &mut tour, &ctx, Vec::new());
         }
-        // Privacy sits below the fold. How far below depends on the platform's
-        // own rows, so scroll until the section is on screen instead of by a
-        // fixed distance: a few points too far and the heading leaves the top
-        // of the view again, and `labels` only holds what a frame painted.
-        let wheel = |delta: f32| {
-            vec![
-                Event::PointerMoved(pos2(590.0, 400.0)),
-                Event::MouseWheel {
-                    unit: egui::MouseWheelUnit::Point,
-                    delta: vec2(0.0, delta),
-                    modifiers: Modifiers::NONE,
-                    phase: egui::TouchPhase::Move,
-                    source: egui::MouseWheelSource::Unknown,
-                },
-            ]
-        };
-        // The heading and the first category it writes, with both switches
-        // between them, have to share one frame for the order to mean
-        // anything.
-        let on_screen = |tour: &Tour| {
-            [
-                "Privacy",
-                "Send read receipts",
-                "Show when you are typing",
-                "Last seen",
-            ]
-            .iter()
-            .all(|label| tour.labels.contains_key(*label))
-        };
-        let mut frames = 0;
-        while !on_screen(&tour) && frames < 40 {
-            frame(&mut app, &mut tour, &ctx, wheel(-160.0));
-            frames += 1;
+        assert!(!tour.labels.contains_key("Send read receipts"));
+        click(&mut app, &mut tour, &ctx, "Privacy");
+        for _ in 0..3 {
+            frame(&mut app, &mut tour, &ctx, Vec::new());
         }
-        assert!(
-            on_screen(&tour),
-            "the Privacy section and its switches are on screen"
-        );
+        assert_eq!(app.settings_section, "Privacy");
         let privacy = *tour.labels.get("Privacy").expect("Privacy section");
         let last_seen = *tour.labels.get("Last seen").expect("account last seen");
         let receipts = *tour
@@ -1859,9 +1827,40 @@ mod tests {
             }
             assert!(
                 tour.labels.contains_key(name),
-                "missing theme choice {name}"
+                "missing theme choice {name}; menu at {menu_pos:?}, visible: {:?}",
+                tour.labels.keys().collect::<Vec<_>>()
             );
         }
+        for _ in 0..20 {
+            if tour.labels.contains_key("Catppuccin") {
+                break;
+            }
+            frame(
+                &mut app,
+                &mut tour,
+                &ctx,
+                vec![
+                    Event::PointerMoved(menu_pos),
+                    Event::MouseWheel {
+                        unit: egui::MouseWheelUnit::Point,
+                        delta: vec2(0.0, 30.0),
+                        modifiers: Modifiers::NONE,
+                        phase: egui::TouchPhase::Move,
+                        source: egui::MouseWheelSource::Unknown,
+                    },
+                ],
+            );
+        }
+        click(&mut app, &mut tour, &ctx, "Catppuccin");
+        assert_eq!(
+            app.settings.custom_theme.as_deref(),
+            Some("Catppuccin.json")
+        );
+        assert_eq!(
+            app.palette.window,
+            egui::Color32::from_rgb(0x1e, 0x1e, 0x2e)
+        );
+        click(&mut app, &mut tour, &ctx, "Catppuccin");
         for _ in 0..20 {
             if tour.labels.contains_key("Follow system") {
                 break;
@@ -1882,20 +1881,31 @@ mod tests {
                 ],
             );
         }
-        // Back at the top, Catppuccin is in full view (Nord can sit at the
-        // menu's cut edge now that it lists more palettes).
-        click(&mut app, &mut tour, &ctx, "Catppuccin");
-        assert_eq!(
-            app.settings.custom_theme.as_deref(),
-            Some("Catppuccin.json")
-        );
-        assert_eq!(
-            app.palette.window,
-            egui::Color32::from_rgb(0x1e, 0x1e, 0x2e)
-        );
-        click(&mut app, &mut tour, &ctx, "Catppuccin");
+        for _ in 0..5 {
+            frame(
+                &mut app,
+                &mut tour,
+                &ctx,
+                vec![
+                    Event::PointerMoved(menu_pos),
+                    Event::MouseWheel {
+                        unit: egui::MouseWheelUnit::Point,
+                        delta: vec2(0.0, 30.0),
+                        modifiers: Modifiers::NONE,
+                        phase: egui::TouchPhase::Move,
+                        source: egui::MouseWheelSource::Unknown,
+                    },
+                ],
+            );
+        }
         click(&mut app, &mut tour, &ctx, "Follow system");
-        assert!(app.settings.custom_theme.is_none());
+        assert!(
+            app.settings.custom_theme.is_none(),
+            "Follow system at {:?}, custom theme {:?}, choice {:?}",
+            tour.labels.get("Follow system"),
+            app.settings.custom_theme,
+            app.settings.theme
+        );
         assert_eq!(app.settings.theme, ThemeChoice::System);
     }
 

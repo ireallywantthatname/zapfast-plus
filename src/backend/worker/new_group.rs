@@ -393,7 +393,10 @@ mod tests {
                     admin: true,
                     info_locked: false,
                     read_only: false,
-                    settings: Default::default(),
+                    settings: crate::model::GroupSettings {
+                        member_usernames: Some(Default::default()),
+                        ..Default::default()
+                    },
                     created_at: 1_700_000_000,
                     unadded: vec![grace.into()],
                 }),

@@ -133,6 +133,14 @@ name or description, in the interface language or in English.
 
 **Appearance**
 
+- **GB → Interface & organization → App icon**: choose ZapFast Plus,
+  WhatsApp Desktop, or WhatsApp Plus from previews. The window and tray icon
+  change immediately. On Windows, the taskbar and installed Start shortcut
+  follow the choice; on Linux, the installed desktop launcher follows it; on
+  macOS, the Dock icon follows it. The installed icon may take a moment to
+  refresh. Flatpak controls its own launcher icon, so that launcher keeps the
+  icon supplied by the package.
+
 - **Theme**: dark, light, follow the system, Messages, or a local JSON
   palette from the themes folder. See [Making a theme]({{ '/themes/' | relative_url }}).
   **Messages** follows the system's light or dark appearance in macOS's

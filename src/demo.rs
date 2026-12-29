@@ -3393,6 +3393,7 @@ pub fn apply_flags(app: &mut App, page: Option<&str>) {
             // unanswered, missed and declined, voice and video, ours and
             // members' (whose names head their bubbles).
             "call-bubbles" => call_bubbles_sample(app),
+            "group-usernames" => group_usernames_sample(app),
             // The Calls tab: with no chat open, its start pane; with the
             // chat that was open, that chat beside the history; with a row
             // picked, that row's chat at the call.
@@ -5291,6 +5292,42 @@ fn call_entries(now: i64) -> Vec<Message> {
         entry.status = Delivery::None;
     }
     entries
+}
+
+/// Rust Berlin with a member who has only a username.
+fn group_usernames_sample(app: &mut App) {
+    const MEMBER: &str = "100000000000042@lid";
+    let group = SAMPLES[1].id;
+    app.locale = crate::i18n::Locale::English;
+    app.typing.clear();
+    if let Some(chat) = app.chats.iter_mut().find(|chat| chat.id == group) {
+        chat.participants.push(MEMBER.to_owned());
+        chat.group_settings.get_or_insert_default().member_usernames =
+            Some([(MEMBER.to_owned(), "river.example".to_owned())].into());
+    }
+    app.index_usernames();
+    if let Some(conversation) = app.conversations.get_mut(group) {
+        let mut row = message(
+            group,
+            "group-usernames",
+            false,
+            crate::util::now() - 60,
+            Content::text("@100000000000042 could you bring the projector tonight?"),
+        );
+        row.sender = "491702222222@s.whatsapp.net".to_owned();
+        row.mentions = vec![MentionRef {
+            user: "100000000000042".to_owned(),
+            id: MEMBER.to_owned(),
+        }];
+        conversation.messages.push(row);
+    }
+    app.open_chat = Some(group.to_owned());
+    info_sample(app, group, InfoView::Overview);
+    app.composer = "@".to_owned();
+    app.mention_start = Some(0);
+    app.mention_selected = 0;
+    app.focus_composer = true;
+    app.scroll_to_bottom = true;
 }
 
 /// Opens Rust Berlin with a run of call entries at its end, one of each
@@ -11463,6 +11500,7 @@ mod tests {
             "updates-composer",
             "updates-rtl",
             "pinned",
+            "group-usernames",
         ] {
             let mut app = self::app();
             apply_flags(&mut app, Some(page));
@@ -12510,7 +12548,7 @@ mod tests {
                     let label = node.label()?.to_owned();
                     let bounds = node.bounds()?;
                     (node.role() == egui::accesskit::Role::Button && label.starts_with(prefix))
-                        .then(|| (label, ((bounds.y0 + bounds.y1) / 2.0 / scale) as f32))
+                        .then_some((label, ((bounds.y0 + bounds.y1) / 2.0 / scale) as f32))
                 })
                 .collect();
             rows.sort_by(|a, b| a.1.total_cmp(&b.1));
@@ -25475,6 +25513,7 @@ mod tests {
                 let ctx = egui::Context::default();
                 app.attach(&ctx);
                 apply_flags(&mut app, Some("settings"));
+                app.settings_section = "Account".into();
                 let me = app.me.clone().expect("the demo is linked");
                 let phone = crate::model::phone_of(&me)
                     .map(crate::util::phone)
@@ -27848,9 +27887,7 @@ mod tests {
                 .expect("the plus button is a tab stop");
             (id, ctx.read_response(id).unwrap().rect.center())
         };
-        // Row 0 sends files, row 1 takes a photo, row 2 documents, row 3
-        // sends a location, row 4 creates a poll.
-        for row in [0.0, 1.0, 2.0, 3.0, 4.0] {
+        for row in 0..6 {
             let mut app = app();
             app.settings.show_shortcut_hints = false;
             let chat = app.open_chat.clone().unwrap();
@@ -27870,7 +27907,7 @@ mod tests {
             );
             let item = egui::pos2(
                 menu.center().x,
-                menu.top() + menu.height() * (1.0 + 2.0 * row) / 10.0,
+                menu.top() + menu.height() * (1.0 + 2.0 * row as f32) / 12.0,
             );
             click(&mut app, &ctx, item);
             assert!(
@@ -27885,19 +27922,22 @@ mod tests {
                 } if *id == chat => Some(*documents),
                 _ => None,
             });
-            if row == 0.0 {
+            if row == 0 {
                 assert_eq!(picked, Some(false), "Send files opens the file picker");
                 assert_eq!(app.dialog, None);
-            } else if row == 1.0 {
+            } else if row == 1 {
                 assert_eq!(picked, None);
                 assert!(app.camera.is_some(), "Take photo opens the camera");
                 assert_eq!(app.camera_chat, Some((app.account().id.clone(), chat)));
-            } else if row == 2.0 {
+            } else if row == 2 {
                 assert_eq!(picked, Some(true), "documents open the file picker");
                 assert_eq!(app.dialog, None);
-            } else if row == 3.0 {
+            } else if row == 3 {
                 assert_eq!(picked, None);
                 assert_eq!(app.dialog, Some(crate::model::Dialog::SendLocation(chat)));
+            } else if row == 4 {
+                assert_eq!(picked, None);
+                assert_eq!(app.dialog, Some(crate::model::Dialog::SendContact(chat)));
             } else {
                 assert_eq!(picked, None);
                 assert_eq!(app.dialog, Some(crate::model::Dialog::CreatePoll(chat)));
@@ -28523,12 +28563,38 @@ mod tests {
         assert_eq!(ctx.memory(|memory| memory.focused()), id);
     }
 
+    #[test]
+    fn tab_scrolls_settings_categories_into_view() {
+        let mut app = app();
+        apply_flags(&mut app, Some("settings"));
+        let ctx = egui::Context::default();
+        app.attach(&ctx);
+        let height = 420.0;
+        for _ in 0..3 {
+            frame_sized(&mut app, &ctx, height, Vec::new());
+        }
+        let privacy = egui::Id::unique(("settings-category", "Privacy"));
+        for _ in 0..30 {
+            frame_sized(&mut app, &ctx, height, tab());
+            if ctx.memory(|memory| memory.has_focus(privacy)) {
+                for _ in 0..3 {
+                    frame_sized(&mut app, &ctx, height, Vec::new());
+                }
+                let focused = ctx.read_response(privacy).unwrap();
+                assert_eq!(focused.interact_rect, focused.rect);
+                assert!(focused.rect.bottom() <= height);
+                return;
+            }
+        }
+        panic!("Tab did not reach Privacy below the fold");
+    }
+
     /// egui does not scroll to focus by itself; Tab must not lead the focus
     /// out of sight in a long page.
     #[test]
     fn tab_scrolls_the_focused_control_into_view() {
         let mut app = app();
-        apply_flags(&mut app, Some("settings"));
+        apply_flags(&mut app, Some("wallpaper"));
         let ctx = egui::Context::default();
         app.attach(&ctx);
         let height = 420.0;
@@ -28580,7 +28646,7 @@ mod tests {
     fn tab_scrolls_a_focused_collapsed_avatar_into_view() {
         for macos in [false, true] {
             let mut app = app();
-            apply_flags(&mut app, Some("settings,rail"));
+            apply_flags(&mut app, Some("wallpaper,rail"));
             let ctx = egui::Context::default();
             app.attach(&ctx);
             if macos {
@@ -28615,7 +28681,7 @@ mod tests {
                 else {
                     continue;
                 };
-                // Settings has its own scrolling; only the rail is under test.
+                // Wallpaper has its own scrolling; only the rail is under test.
                 if !ids
                     .iter()
                     .any(|id| avatar(&ctx, id).is_some_and(|rect| rect == focused.rect))

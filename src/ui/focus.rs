@@ -25,6 +25,7 @@ pub enum Stop {
     ChatSearchDate,
     ChatSearchField,
     ChatSearchDay,
+    ChatSearchMore,
     /// The info panel's close or back button, then its buttons and tabs
     /// in reading order. Its members, pictures, documents and links are
     /// pointer and accessibility targets, like chat rows.

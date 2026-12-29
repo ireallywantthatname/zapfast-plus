@@ -159,6 +159,7 @@
             # client is built, and the build sandbox has none, so the updater's
             # test needs cacert's (its setup hook sets SSL_CERT_FILE).
             nativeCheckInputs = [ pkgs.cacert ];
+            SSL_CERT_FILE = "${pkgs.cacert}/etc/ssl/certs/ca-bundle.crt";
             ZAPFAST_TEST_RTL_FONT = "${pkgs.dejavu_fonts}/share/fonts/truetype/DejaVuSans.ttf";
 
             # Newer nixpkgs' cargoSetupHook (NixOS/nixpkgs#537108) sets
@@ -180,7 +181,8 @@
               pkgs.lib.optionalString isLinux ''
                 find $out/bin -type f -exec remove-references-to -t ${pkgs.stdenv.cc} {} +
                 wrapProgram $out/bin/zapfast \
-                  --prefix LD_LIBRARY_PATH : ${pkgs.lib.makeLibraryPath runtimeLibs}
+                  --prefix LD_LIBRARY_PATH : ${pkgs.lib.makeLibraryPath runtimeLibs} \
+                  --set-default SSL_CERT_FILE ${pkgs.cacert}/etc/ssl/certs/ca-bundle.crt
               ''
               # Sign after the strip hook, which would invalidate the signature.
               # The entitlement allows microphone access for voice messages.

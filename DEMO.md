@@ -92,6 +92,9 @@ locked.
 `--demo-page call-bubbles` ends a group with one call entry of each kind
 (answered with a length, unanswered, missed and declined, voice and video,
 ours and members'), and `call-entries` files the sample calls in a chat.
+`--demo-page group-usernames` is a group with a member who shows no number,
+only a username: mentioned in a message, listed in the mention list and in
+the group's info.
 `--demo-page video` shows a video and round video messages,
 `--demo-page video-expanded` the video playing in the full-window viewer, and
 `video-playing` or `note-playing` starts one of them, silently.

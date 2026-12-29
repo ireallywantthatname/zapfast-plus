@@ -1,12 +1,12 @@
 //! UI for all 30 GBWhatsApp-inspired settings, dialogs, and banners.
 
-use egui::{Align, CornerRadius, Frame, Layout, Margin, Stroke, Vec2, vec2};
+use egui::{Align, CornerRadius, Frame, Layout, Margin, Sense, Stroke, Vec2, vec2};
 
 use crate::app::App;
 use crate::emoji::EmojiStyle;
 use crate::gb::{
-    AutoReplyRule, CallBlockAction, ChatMediaVisibility, ChatPrivacyOverride, QuickReply,
-    TRANSLATE_LANGS, VideoSendMode,
+    AppIconStyle, AutoReplyRule, CallBlockAction, ChatMediaVisibility, ChatPrivacyOverride,
+    QuickReply, TRANSLATE_LANGS, VideoSendMode,
 };
 use crate::i18n::gettext;
 use crate::model::{Action, ChatKind, Dialog, Page};
@@ -76,9 +76,7 @@ fn gb_switch(
 fn privacy_section(app: &App) -> Section {
     let locale = app.locale;
     let palette = app.palette;
-    let mut s = Section::new(Text::from(
-        gettext(locale, "GB — Privacy & discretion").into_owned(),
-    ));
+    let mut s = Section::new(translated(locale, "GB — Privacy & discretion"));
 
     // #4 Modo fantasma (master switch)
     s.row(
@@ -565,9 +563,7 @@ fn privacy_section(app: &App) -> Section {
 fn productivity_section(app: &App) -> Section {
     let locale = app.locale;
     let palette = app.palette;
-    let mut s = Section::new(Text::from(
-        gettext(locale, "GB — Messaging & productivity").into_owned(),
-    ));
+    let mut s = Section::new(translated(locale, "GB — Messaging & productivity"));
 
     // #13 Mensagem rápida para número não salvo
     s.block(
@@ -1213,9 +1209,7 @@ fn productivity_section(app: &App) -> Section {
 fn media_status_section(app: &App) -> Section {
     let locale = app.locale;
     let palette = app.palette;
-    let mut s = Section::new(Text::from(
-        gettext(locale, "GB — Media, audio & status").into_owned(),
-    ));
+    let mut s = Section::new(translated(locale, "GB — Media, audio & status"));
 
     let now = crate::util::now();
     let status_count = app.statuses.iter().filter(|s| s.is_live(now)).count();
@@ -1562,12 +1556,55 @@ fn media_status_section(app: &App) -> Section {
 }
 
 /// 26..30: Interface e organização.
+fn app_icon_preview(style: AppIconStyle, size: f32) -> egui::Image<'static> {
+    let uri = match style {
+        AppIconStyle::ZapFastPlus => "bytes://gb-app-icon/zapfast-plus",
+        AppIconStyle::WhatsAppDesktop => "bytes://gb-app-icon/whatsapp-desktop",
+        AppIconStyle::WhatsAppPlus => "bytes://gb-app-icon/whatsapp-plus",
+    };
+    egui::Image::from_bytes(uri, crate::util::app_icon_png(style))
+        .fit_to_exact_size(vec2(size, size))
+}
+
 fn interface_section(app: &App) -> Section {
     let locale = app.locale;
     let palette = app.palette;
-    let mut s = Section::new(Text::from(
-        gettext(locale, "GB — Interface & organization").into_owned(),
-    ));
+    let mut s = Section::new(translated(locale, "GB — Interface & organization"));
+
+    s.row(
+        gettext(locale, "App icon").into_owned(),
+        gettext(
+            locale,
+            "Choose the icon for the window, tray, and installed launcher. Flatpak manages its own launcher icon.",
+        )
+        .into_owned(),
+        |ui, app| {
+            let current = app.settings.gb.app_icon_style;
+            ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                ui.add(app_icon_preview(current, 44.0));
+                egui::ComboBox::from_id_salt("gb-app-icon")
+                    .selected_text(gettext(app.locale, current.label()))
+                    .width(175.0)
+                    .show_ui(ui, |ui| {
+                        for style in AppIconStyle::ALL {
+                            ui.horizontal(|ui| {
+                                let picture = ui.add(
+                                    app_icon_preview(style, 34.0).sense(Sense::click()),
+                                );
+                                let choice = ui.selectable_label(
+                                    current == style,
+                                    gettext(app.locale, style.label()),
+                                );
+                                if (picture.clicked() || choice.clicked()) && current != style {
+                                    app.actions.push(Action::GbSetAppIcon(style));
+                                    ui.close();
+                                }
+                            });
+                        }
+                    });
+            });
+        },
+    );
 
     // #26 Abas separadas no topo (Conversas, Não lidas, Grupos, Favoritos)
     s.row(

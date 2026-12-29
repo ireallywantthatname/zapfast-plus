@@ -9,6 +9,14 @@ on:
         description: Existing release tag on main to rebuild
         required: true
         type: string
+      macos_runner:
+        description: macOS runner for the universal app
+        required: false
+        default: macos-15-intel
+        type: choice
+        options:
+          - macos-15-intel
+          - macos-26-intel
 
 permissions:
   contents: read
@@ -218,7 +226,7 @@ jobs:
       contents: read
       id-token: write
       attestations: write
-    runs-on: macos-15-intel
+    runs-on: ${{ inputs.macos_runner || 'macos-15-intel' }}
     env:
       LIBWEBP_SYS_STATIC: "1"
       # Complete Apple credentials enable native-packages signing/notarization.

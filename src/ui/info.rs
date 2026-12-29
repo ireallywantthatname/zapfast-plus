@@ -4019,6 +4019,7 @@ mod tests {
             members_share_link: true,
             admins: vec![creator.into(), admin.into()],
             super_admins: vec![creator.into()],
+            member_usernames: None,
         });
         app.chats.push(chat);
         let avatar_path = directory.path().join("regular.jpg");

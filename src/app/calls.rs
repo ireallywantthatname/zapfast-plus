@@ -20,6 +20,7 @@ use super::{App, CALL_FAREWELL, notification_sound};
 use crate::backend::{Backend, Command};
 use crate::call_tones::Tone;
 use crate::calls::{CallPhase, CallUpdate};
+use crate::keep_awake::Awake;
 use crate::model::{AccountId, Action, CallDirection, Chat, ChatId, Dialog};
 use crate::settings::NotificationSound;
 
@@ -577,6 +578,25 @@ impl App {
             _ => None,
         };
         self.call_tones.set(tone);
+        let awake = self.call_awake();
+        self.keep_awake.set(awake);
+    }
+
+    fn call_awake(&self) -> Option<Awake> {
+        let call = self.call.as_ref()?;
+        if !call.phase.is_live() || call.phase == CallPhase::Incoming {
+            return None;
+        }
+        let group_video = call
+            .group
+            .iter()
+            .flat_map(|group| &group.participants)
+            .any(|person| person.video);
+        Some(if call.camera_on || call.remote_video || group_video {
+            Awake::Screen
+        } else {
+            Awake::Computer
+        })
     }
 
     /// The tone playing for the call now, if any.
@@ -1081,6 +1101,23 @@ mod tests {
         app.handle_call_update(update(1, CallPhase::Active));
         assert_eq!(app.call_notified, None);
         assert!(app.call_surface_open(), "the running call is the screen");
+    }
+
+    #[test]
+    fn calls_keep_the_computer_or_screen_awake_only_while_live() {
+        let directory = tempfile::tempdir().unwrap();
+        let (mut app, _) = app(directory.path());
+        assert_eq!(app.keep_awake.current(), None);
+        app.handle_call_update(update(1, CallPhase::Incoming));
+        assert_eq!(app.keep_awake.current(), None);
+        app.handle_call_update(update(1, CallPhase::Active));
+        assert_eq!(app.keep_awake.current(), Some(Awake::Computer));
+        let mut video = update(1, CallPhase::Active);
+        video.remote_video = true;
+        app.handle_call_update(video);
+        assert_eq!(app.keep_awake.current(), Some(Awake::Screen));
+        app.handle_call_update(ended(1, CallOutcome::Answered));
+        assert_eq!(app.keep_awake.current(), None);
     }
 
     #[test]

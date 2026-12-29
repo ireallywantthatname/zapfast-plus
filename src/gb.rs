@@ -220,6 +220,28 @@ fn default_true() -> bool {
     true
 }
 
+/// Icon shown by the running app and its installed launcher where supported.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AppIconStyle {
+    #[default]
+    ZapFastPlus,
+    WhatsAppDesktop,
+    WhatsAppPlus,
+}
+
+impl AppIconStyle {
+    pub const ALL: [Self; 3] = [Self::ZapFastPlus, Self::WhatsAppDesktop, Self::WhatsAppPlus];
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::ZapFastPlus => "ZapFast Plus",
+            Self::WhatsAppDesktop => "WhatsApp Desktop",
+            Self::WhatsAppPlus => "WhatsApp Plus",
+        }
+    }
+}
+
 fn default_max_inline_video_mb() -> u32 {
     64
 }
@@ -1031,6 +1053,9 @@ pub struct GbSettings {
     pub send_images_hd: bool,
 
     // --- Interface e organização (26-30) ---
+    /// Icon used by the window, Dock, tray and installed launcher.
+    #[serde(default)]
+    pub app_icon_style: AppIconStyle,
     /// 26. Show GB-style top tabs (Conversas, Não lidas, Grupos, Favoritos) in chat list.
     pub classic_chat_tabs: bool,
     /// 27a. Allow pinning more than 3 chats locally at the top of the list.
@@ -1147,6 +1172,7 @@ impl Default for GbSettings {
             reminders: Vec::new(),
             cycle_all_voice_speeds: true,
             send_images_hd: true,
+            app_icon_style: AppIconStyle::default(),
             classic_chat_tabs: false,
             unlimited_local_pins: true,
             local_pinned_chats: Vec::new(),
@@ -2200,6 +2226,16 @@ pub fn format_local_short(ts: i64) -> String {
 mod tests {
     use super::*;
 
+    #[test]
+    fn app_icon_choice_defaults_to_the_fork_and_survives_settings_round_trip() {
+        let old: GbSettings = serde_json::from_str("{}").unwrap();
+        assert_eq!(old.app_icon_style, AppIconStyle::ZapFastPlus);
+        let mut changed = old;
+        changed.app_icon_style = AppIconStyle::WhatsAppPlus;
+        let restored: GbSettings =
+            serde_json::from_str(&serde_json::to_string(&changed).unwrap()).unwrap();
+        assert_eq!(restored.app_icon_style, AppIconStyle::WhatsAppPlus);
+    }
     #[test]
     fn quick_reply_expands_on_space_and_on_send() {
         let list = vec![

@@ -703,8 +703,8 @@ impl Worker {
     }
 }
 
-/// A group's permissions and admins from its metadata, members under
-/// canonical chat ids. Only an explicit "all members" lets members add
+/// A group's permissions, admins and usernames from its metadata, members
+/// under canonical chat ids. Only an explicit "all members" lets members add
 /// people or share the link: WhatsApp's default is admins only.
 pub(super) fn settings_of(
     metadata: &GroupMetadata,
@@ -717,20 +717,31 @@ pub(super) fn settings_of(
         members_share_link: metadata.member_link_mode == Some(MemberLinkMode::AllMemberLink),
         ..GroupSettings::default()
     };
+    let mut usernames = BTreeMap::new();
     for participant in &metadata.participants {
-        if !participant.is_admin() {
-            continue;
-        }
         let id = participant
             .phone_number
             .as_ref()
             .map(|jid| new_group::canonical_jid(jid, lids))
             .unwrap_or_else(|| new_group::canonical_jid(&participant.jid, lids));
+        if crate::model::phone_of(&id).is_none()
+            && let Some(name) = participant
+                .username
+                .as_deref()
+                .map(|name| name.trim().trim_start_matches('@'))
+                .filter(|name| !name.is_empty())
+        {
+            usernames.insert(id.clone(), name.to_owned());
+        }
+        if !participant.is_admin() {
+            continue;
+        }
         if participant.is_super_admin() {
             settings.super_admins.push(id.clone());
         }
         settings.admins.push(id);
     }
+    settings.member_usernames = Some(usernames);
     settings
 }
 
@@ -869,11 +880,48 @@ mod tests {
                 members_share_link: false,
                 admins: vec!["15550000003@s.whatsapp.net".into(), ADA.into()],
                 super_admins: vec!["15550000003@s.whatsapp.net".into()],
+                member_usernames: Some(BTreeMap::new()),
             }
         );
         // Unsaid modes are WhatsApp's default: admins only.
         let bare = settings_of(&GroupMetadata::new(GROUP.parse().unwrap()), &lids);
         assert!(!bare.members_add && !bare.members_share_link);
+    }
+
+    #[test]
+    fn usernames_are_kept_for_members_who_show_no_number() {
+        let lids = HashMap::from([("900".to_owned(), "15550000003".to_owned())]);
+        let member = |jid: &str, username: &str| {
+            let mut member = GroupParticipant::new(jid.parse().unwrap());
+            member.username = Some(username.into());
+            member
+        };
+        let mut hidden = member("700@lid", " @river.example ");
+        hidden.participant_type = ParticipantType::Admin;
+        let mut numbered = member("200@lid", "ada.example");
+        numbered.phone_number = Some(ADA.parse().unwrap());
+        let learned = member("900@lid", "grace.example");
+        let blank = member("800@lid", " @ ");
+        let none = GroupParticipant::new("600@lid".parse().unwrap());
+        let mut metadata = GroupMetadata::new(GROUP.parse().unwrap());
+        metadata.participants = vec![hidden, numbered, learned, blank, none];
+        let settings = settings_of(&metadata, &lids);
+        assert_eq!(
+            settings.member_usernames,
+            Some(BTreeMap::from([(
+                "700@lid".to_owned(),
+                "river.example".to_owned()
+            )]))
+        );
+        assert_eq!(settings.admins, ["700@lid"]);
+    }
+
+    #[test]
+    fn settings_filed_before_usernames_still_load() {
+        let settings: GroupSettings =
+            serde_json::from_str(r#"{"announce":true,"admins":["1@lid"]}"#).unwrap();
+        assert!(settings.announce);
+        assert_eq!(settings.member_usernames, None);
     }
 
     #[test]

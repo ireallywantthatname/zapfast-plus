@@ -77,73 +77,6 @@ impl LinkStatus {
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::LinkStatus;
-
-    /// Quitting stops waiting for a runtime still busy at the deadline,
-    /// and waits for one that ends in time.
-    #[test]
-    fn quitting_waits_for_the_runtime_only_until_the_deadline() {
-        use std::time::{Duration, Instant};
-        let (release, held) = std::sync::mpsc::channel::<()>();
-        let (mut busy, _) = super::Backend::detached();
-        busy.thread = Some(std::thread::spawn(move || {
-            let _ = held.recv();
-        }));
-        assert!(!busy.wait_for_shutdown(Instant::now() + Duration::from_millis(50)));
-        release.send(()).unwrap();
-
-        let (mut done, _) = super::Backend::detached();
-        done.thread = Some(std::thread::spawn(|| {}));
-        assert!(done.wait_for_shutdown(Instant::now() + Duration::from_secs(60)));
-        let (mut never_started, _) = super::Backend::detached();
-        assert!(never_started.wait_for_shutdown(Instant::now()));
-    }
-
-    #[test]
-    fn backend_waits_for_window_acknowledgement_before_touching_storage() {
-        let directory = tempfile::tempdir().unwrap();
-        let dirs = crate::paths::AppDirs::under(directory.path());
-        let mut backend = super::Backend::spawn(
-            dirs.as_account(),
-            crate::i18n::Locale::default(),
-            super::Waker::default(),
-        );
-        assert!(!dirs.session_db().exists());
-        assert!(!dirs.archive_db().exists());
-        // Closing before a first frame must cancel startup without connecting
-        // or hanging while joining the waiting worker.
-        backend.shutdown();
-        assert!(!dirs.session_db().exists());
-        assert!(!dirs.archive_db().exists());
-    }
-
-    #[test]
-    fn link_logs_redact_pairing_credentials() {
-        let qr = "qr-payload-that-links-an-account";
-        let code = "12345678";
-        let phone = "573001234567";
-        let status = LinkStatus::Unlinked {
-            qr: Some(qr.into()),
-            pair_code: Some(code.into()),
-            pairing_phone: Some(phone.into()),
-        };
-
-        // The previous Debug formatting leaked every field into zapfast.log.
-        let previous = format!("link: {status:?}");
-        assert!(previous.contains(qr));
-        assert!(previous.contains(code));
-        assert!(previous.contains(phone));
-
-        let current = format!("link: {}", status.log_label());
-        assert_eq!(current, "link: unlinked");
-        assert!(!current.contains(qr));
-        assert!(!current.contains(code));
-        assert!(!current.contains(phone));
-    }
-}
-
 /// Oldest loaded message timestamp and id used as a page boundary.
 pub type PageKey = (i64, String);
 
@@ -283,6 +216,11 @@ pub enum Command {
         latitude: f64,
         longitude: f64,
         quoting: Option<crate::model::ReplyTarget>,
+    },
+    SendContact {
+        chat: ChatId,
+        contact: ChatId,
+        name: String,
     },
     ReplyInteractive {
         chat: ChatId,
@@ -436,6 +374,7 @@ pub enum Command {
         query: String,
         from: Option<i64>,
         until: Option<i64>,
+        limit: usize,
     },
     /// Stars or unstars one archived message.
     SetStar {
@@ -1723,10 +1662,19 @@ pub enum Event {
         query: String,
         from: Option<i64>,
         until: Option<i64>,
+        limit: usize,
         messages: Vec<Message>,
         /// Whether the archive held more matches than `messages` carries, so
         /// the pane can say so instead of dropping them silently.
         truncated: bool,
+    },
+    /// An in-chat search failed; the matching page can be requested again.
+    ChatSearchFailed {
+        chat: ChatId,
+        query: String,
+        from: Option<i64>,
+        until: Option<i64>,
+        limit: usize,
     },
     /// One chat's media, documents and links, newest first, for the info
     /// panel, or why they could not be listed.
@@ -2600,5 +2548,67 @@ impl Backend {
         }
         let _ = thread.join();
         true
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::LinkStatus;
+
+    #[test]
+    fn quitting_waits_for_the_runtime_only_until_the_deadline() {
+        use std::time::{Duration, Instant};
+        let (release, held) = std::sync::mpsc::channel::<()>();
+        let (mut busy, _) = super::Backend::detached();
+        busy.thread = Some(std::thread::spawn(move || {
+            let _ = held.recv();
+        }));
+        assert!(!busy.wait_for_shutdown(Instant::now() + Duration::from_millis(50)));
+        release.send(()).unwrap();
+
+        let (mut done, _) = super::Backend::detached();
+        done.thread = Some(std::thread::spawn(|| {}));
+        assert!(done.wait_for_shutdown(Instant::now() + Duration::from_secs(60)));
+        let (mut never_started, _) = super::Backend::detached();
+        assert!(never_started.wait_for_shutdown(Instant::now()));
+    }
+
+    #[test]
+    fn backend_waits_for_window_acknowledgement_before_touching_storage() {
+        let directory = tempfile::tempdir().unwrap();
+        let dirs = crate::paths::AppDirs::under(directory.path());
+        let mut backend = super::Backend::spawn(
+            dirs.as_account(),
+            crate::i18n::Locale::default(),
+            super::Waker::default(),
+        );
+        assert!(!dirs.session_db().exists());
+        assert!(!dirs.archive_db().exists());
+        backend.shutdown();
+        assert!(!dirs.session_db().exists());
+        assert!(!dirs.archive_db().exists());
+    }
+
+    #[test]
+    fn link_logs_redact_pairing_credentials() {
+        let qr = "qr-payload-that-links-an-account";
+        let code = "12345678";
+        let phone = "573001234567";
+        let status = LinkStatus::Unlinked {
+            qr: Some(qr.into()),
+            pair_code: Some(code.into()),
+            pairing_phone: Some(phone.into()),
+        };
+
+        let previous = format!("link: {status:?}");
+        assert!(previous.contains(qr));
+        assert!(previous.contains(code));
+        assert!(previous.contains(phone));
+
+        let current = format!("link: {}", status.log_label());
+        assert_eq!(current, "link: unlinked");
+        assert!(!current.contains(qr));
+        assert!(!current.contains(code));
+        assert!(!current.contains(phone));
     }
 }

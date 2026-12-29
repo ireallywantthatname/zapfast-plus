@@ -971,6 +971,113 @@ pub fn app_icon_rgba(size: usize) -> Vec<u8> {
     }
 }
 
+/// The selected runtime icon, at the size requested by the window or tray.
+pub fn app_icon_rgba_for(style: crate::gb::AppIconStyle, size: usize) -> Vec<u8> {
+    use crate::gb::AppIconStyle;
+    match style {
+        AppIconStyle::ZapFastPlus => app_icon_rgba(size),
+        AppIconStyle::WhatsAppDesktop => {
+            static ICON: std::sync::OnceLock<Option<image::RgbaImage>> = std::sync::OnceLock::new();
+            rounded_icon(
+                ICON.get_or_init(|| {
+                    image::load_from_memory(include_bytes!(
+                        "../packaging/icons/whatsapp-desktop.png"
+                    ))
+                    .ok()
+                    .map(|image| image.to_rgba8())
+                }),
+                size,
+            )
+        }
+        AppIconStyle::WhatsAppPlus => {
+            static ICON: std::sync::OnceLock<Option<image::RgbaImage>> = std::sync::OnceLock::new();
+            rounded_icon(
+                ICON.get_or_init(|| {
+                    image::load_from_memory(include_bytes!("../packaging/icons/whatsapp-plus.png"))
+                        .ok()
+                        .map(|image| image.to_rgba8())
+                }),
+                size,
+            )
+        }
+    }
+}
+
+fn rounded_icon(icon: &Option<image::RgbaImage>, size: usize) -> Vec<u8> {
+    let mut rgba = raster_icon(icon, size);
+    round_icon_corners(&mut rgba, size.max(1));
+    rgba
+}
+
+/// A small rounded-square mask, applied after scaling so every icon size has
+/// an antialiased edge. The embedded artwork is left untouched.
+fn round_icon_corners(rgba: &mut [u8], size: usize) {
+    let radius = (size as f32 * 0.16).max(3.2);
+    let center = size as f32 / 2.0;
+    let straight = center - radius;
+    const OFFSETS: [f32; 4] = [0.125, 0.375, 0.625, 0.875];
+    for y in 0..size {
+        for x in 0..size {
+            if (x as f32 - center).abs() < straight - 1.0
+                || (y as f32 - center).abs() < straight - 1.0
+            {
+                continue;
+            }
+            let mut covered = 0;
+            for oy in OFFSETS {
+                for ox in OFFSETS {
+                    let dx = ((x as f32 + ox - center).abs() - straight).max(0.0);
+                    let dy = ((y as f32 + oy - center).abs() - straight).max(0.0);
+                    if dx * dx + dy * dy <= radius * radius {
+                        covered += 1;
+                    }
+                }
+            }
+            let alpha = &mut rgba[(y * size + x) * 4 + 3];
+            *alpha = ((*alpha as usize * covered + 8) / 16) as u8;
+        }
+    }
+}
+
+fn raster_icon(icon: &Option<image::RgbaImage>, size: usize) -> Vec<u8> {
+    let Some(icon) = icon else {
+        return app_icon_rgba(size);
+    };
+    image::imageops::resize(
+        icon,
+        size.max(1) as u32,
+        size.max(1) as u32,
+        image::imageops::FilterType::Lanczos3,
+    )
+    .into_raw()
+}
+
+/// Encoded icon for launchers, previews and the macOS Dock.
+pub fn app_icon_png(style: crate::gb::AppIconStyle) -> &'static [u8] {
+    use crate::gb::AppIconStyle;
+    match style {
+        AppIconStyle::ZapFastPlus => include_bytes!("../packaging/macos/icon-1024.png"),
+        AppIconStyle::WhatsAppDesktop => {
+            static PNG: std::sync::OnceLock<Vec<u8>> = std::sync::OnceLock::new();
+            PNG.get_or_init(|| rounded_icon_png(style)).as_slice()
+        }
+        AppIconStyle::WhatsAppPlus => {
+            static PNG: std::sync::OnceLock<Vec<u8>> = std::sync::OnceLock::new();
+            PNG.get_or_init(|| rounded_icon_png(style)).as_slice()
+        }
+    }
+}
+
+fn rounded_icon_png(style: crate::gb::AppIconStyle) -> Vec<u8> {
+    let rgba = app_icon_rgba_for(style, 512);
+    let image = image::RgbaImage::from_raw(512, 512, rgba).expect("512-pixel app icon");
+    let mut encoded = std::io::Cursor::new(Vec::new());
+    image::DynamicImage::ImageRgba8(image)
+        .write_to(&mut encoded, image::ImageFormat::Png)
+        .expect("encode bundled app icon");
+    encoded.into_inner()
+}
+
 fn render_mark(mark: &[u8], size: usize) -> Option<Vec<u8>> {
     let side = size.max(1) as u32;
     let tree = resvg::usvg::Tree::from_data(mark, &resvg::usvg::Options::default()).ok()?;
@@ -1065,24 +1172,44 @@ type TrayIcon = fn(usize) -> Vec<u8>;
 /// The tray icon and its monochrome template for `count` unread chats. The
 /// tray takes plain functions, so each badge is one of its own.
 pub fn tray_icons(count: u32) -> (TrayIcon, TrayIcon) {
-    fn pair<const COUNT: u32>() -> (TrayIcon, TrayIcon) {
+    tray_icons_for(crate::gb::AppIconStyle::ZapFastPlus, count)
+}
+
+/// Badge the selected colour icon without changing its monochrome template.
+pub fn tray_icons_for(style: crate::gb::AppIconStyle, count: u32) -> (TrayIcon, TrayIcon) {
+    fn colour<const STYLE: u8>(size: usize) -> Vec<u8> {
+        let style = match STYLE {
+            1 => crate::gb::AppIconStyle::WhatsAppDesktop,
+            2 => crate::gb::AppIconStyle::WhatsAppPlus,
+            _ => crate::gb::AppIconStyle::ZapFastPlus,
+        };
+        app_icon_rgba_for(style, size)
+    }
+    fn pair<const STYLE: u8, const COUNT: u32>() -> (TrayIcon, TrayIcon) {
         (
-            |size| badged(app_icon_rgba(size), size, COUNT, false),
+            |size| badged(colour::<STYLE>(size), size, COUNT, false),
             |size| badged(tray_template_rgba(size), size, COUNT, true),
         )
     }
-    match tray_badge_level(count) {
-        0 => (app_icon_rgba, tray_template_rgba),
-        1 => pair::<1>(),
-        2 => pair::<2>(),
-        3 => pair::<3>(),
-        4 => pair::<4>(),
-        5 => pair::<5>(),
-        6 => pair::<6>(),
-        7 => pair::<7>(),
-        8 => pair::<8>(),
-        9 => pair::<9>(),
-        _ => pair::<{ TRAY_BADGE_MAX + 1 }>(),
+    fn levels<const STYLE: u8>(count: u32) -> (TrayIcon, TrayIcon) {
+        match tray_badge_level(count) {
+            0 => (colour::<STYLE>, tray_template_rgba),
+            1 => pair::<STYLE, 1>(),
+            2 => pair::<STYLE, 2>(),
+            3 => pair::<STYLE, 3>(),
+            4 => pair::<STYLE, 4>(),
+            5 => pair::<STYLE, 5>(),
+            6 => pair::<STYLE, 6>(),
+            7 => pair::<STYLE, 7>(),
+            8 => pair::<STYLE, 8>(),
+            9 => pair::<STYLE, 9>(),
+            _ => pair::<STYLE, { TRAY_BADGE_MAX + 1 }>(),
+        }
+    }
+    match style {
+        crate::gb::AppIconStyle::ZapFastPlus => levels::<0>(count),
+        crate::gb::AppIconStyle::WhatsAppDesktop => levels::<1>(count),
+        crate::gb::AppIconStyle::WhatsAppPlus => levels::<2>(count),
     }
 }
 
@@ -1706,6 +1833,34 @@ mod tests {
 
     /// The menu-bar template is the disc with the bubble cut out: solid in
     /// the bubble's middle, clear along its outline and outside the disc.
+    #[test]
+    fn alternate_app_icons_render_at_window_and_tray_sizes() {
+        use crate::gb::AppIconStyle;
+        let icons: Vec<_> = AppIconStyle::ALL
+            .into_iter()
+            .map(|style| super::app_icon_rgba_for(style, 32))
+            .collect();
+        assert!(icons.iter().all(|rgba| rgba.len() == 32 * 32 * 4));
+        assert_ne!(icons[0], icons[1]);
+        assert_ne!(icons[1], icons[2]);
+        for style in AppIconStyle::ALL {
+            let (icon, _) = super::tray_icons_for(style, 3);
+            assert_ne!(icon(32), super::app_icon_rgba_for(style, 32));
+        }
+        for style in [AppIconStyle::WhatsAppDesktop, AppIconStyle::WhatsAppPlus] {
+            for size in [16, 32, 256] {
+                let rgba = super::app_icon_rgba_for(style, size);
+                assert_eq!(rgba[3], 0, "{style:?} at {size}px has transparent corners");
+                assert_eq!(rgba[(size / 2 * size + size / 2) * 4 + 3], 255);
+            }
+            let png = image::load_from_memory(super::app_icon_png(style))
+                .unwrap()
+                .to_rgba8();
+            assert_eq!(png.get_pixel(0, 0).0[3], 0);
+            assert_eq!(png.get_pixel(256, 256).0[3], 255);
+        }
+    }
+
     #[test]
     fn the_tray_icon_counts_unread_chats_up_to_nine_and_more() {
         use super::{app_icon_rgba, tray_icons, tray_template_rgba};

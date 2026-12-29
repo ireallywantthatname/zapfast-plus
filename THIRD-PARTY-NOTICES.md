@@ -1,5 +1,10 @@
 # Third-party notices
 
+## Optional WhatsApp Desktop icon
+
+`packaging/icons/whatsapp-desktop.png`
+`packaging/icons/whatsapp-plus.png`
+
 ## Pidgin notification sounds
 
 `assets/sounds/receive.wav` and `assets/sounds/alert.wav`, built into ZapFast,

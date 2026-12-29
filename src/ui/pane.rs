@@ -364,6 +364,19 @@ fn search(app: &mut App, ui: &mut egui::Ui, overlay: bool) {
                     let (rect, _) = ui.allocate_exact_size(line.size(), Sense::hover());
                     line.paint(ui, rect.min, palette.dim);
                 });
+                ui.add_space(8.0);
+                let fixed = egui::UiBuilder::new().scope_id(egui::Id::unique("chat-search-more"));
+                ui.scope_builder(fixed, |ui| {
+                    ui.vertical_centered(|ui| {
+                        let label = crate::i18n::gettext(app.locale, "Show older matches");
+                        if theme::soft_button(ui, &palette, None, &label, false)
+                            .tab_stop(Stop::ChatSearchMore)
+                            .clicked()
+                        {
+                            app.actions.push(Action::MoreChatHits);
+                        }
+                    });
+                });
             }
             ui.add_space(8.0);
         });

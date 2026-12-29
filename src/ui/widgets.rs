@@ -1122,7 +1122,7 @@ pub fn ink_middle(galley: &egui::Galley) -> Option<f32> {
     let top = capital.pos.y + capital.uv_rect.offset.y;
     let bottom = descender.pos.y + descender.uv_rect.offset.y + descender.uv_rect.size.y;
     (!capital.uv_rect.is_nothing() && !descender.uv_rect.is_nothing())
-        .then(|| row.pos.y + (top + bottom) / 2.0)
+        .then_some(row.pos.y + (top + bottom) / 2.0)
 }
 
 /// Where a search field's text was laid out last frame, for layout tests.

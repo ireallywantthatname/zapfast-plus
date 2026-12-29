@@ -73,6 +73,25 @@ pub struct Archive {
 
 pub type Result<T> = std::result::Result<T, rusqlite::Error>;
 
+/// Classification used by the chat info lists. Keep this expression identical
+/// in the index and its queries so SQLite can use the index.
+const SHARED_KIND: &str = r#"CASE substr(content, 1, 14)
+    WHEN '{"kind":"image' THEN 'media'
+    WHEN '{"kind":"video' THEN 'media'
+    WHEN '{"kind":"docum' THEN 'document'
+    WHEN '{"kind":"text"' THEN CASE WHEN content LIKE '%"preview":{%'
+        OR content LIKE '%http://%'
+        OR content LIKE '%https://%'
+        OR content LIKE '%www.%' THEN 'link' END
+END"#;
+
+fn create_shared_index(connection: &Connection) -> Result<()> {
+    connection.execute_batch(&format!(
+        "CREATE INDEX IF NOT EXISTS messages_shared ON messages (chat, {SHARED_KIND}, timestamp)
+         WHERE {SHARED_KIND} IS NOT NULL;"
+    ))
+}
+
 /// Writes that commit together, or not at all.
 ///
 /// Batches nest. The outermost one is the transaction; inside another it is
@@ -722,6 +741,7 @@ impl Archive {
         Self::migrate_legacy_community_columns(&connection)?;
         connection.execute_batch(broadcast_lists::INDEX)?;
         connection.execute_batch(UNREAD_MENTION_INDEXES)?;
+        create_shared_index(&connection)?;
         favorites::adopt_local_marks(&connection)?;
         Self::prune_receipts(&connection)?;
         Ok(Self { connection })
@@ -2207,7 +2227,7 @@ impl Archive {
         if self.message_removed(&message.chat, &message.id)? {
             return Ok(());
         }
-        self.connection.execute(
+        let mut insert = self.connection.prepare_cached(
             "INSERT INTO messages (chat, id, sender, sender_name, from_me, timestamp, content, status, quoted, reactions, edited, raw, thumbnail, mentions, forwarded, delivered_at, read_at, history_order)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?19)
              ON CONFLICT(chat, id) DO UPDATE SET
@@ -2231,32 +2251,32 @@ impl Archive {
                 forwarded = excluded.forwarded,
                 delivered_at = COALESCE(delivered_at, excluded.delivered_at),
                 read_at = COALESCE(read_at, excluded.read_at)",
-            params![
-                message.chat,
-                message.id,
-                message.sender,
-                message.sender_name,
-                message.from_me,
-                message.timestamp,
-                serde_json::to_string(&message.content).unwrap_or_default(),
-                status_rank(message.status),
-                message
-                    .quoted
-                    .as_ref()
-                    .map(|quoted| serde_json::to_string(quoted).unwrap_or_default()),
-                serde_json::to_string(&message.reactions).unwrap_or_default(),
-                message.edited,
-                raw,
-                message.thumbnail.as_deref(),
-                serde_json::to_string(&message.mentions).unwrap_or_default(),
-                message.forwarded,
-                message.delivered_at,
-                message.read_at,
-                // An explicit failure still writes over a further state.
-                status_rank(Delivery::Failed),
-                message.history_order,
-            ],
         )?;
+        insert.execute(params![
+            message.chat,
+            message.id,
+            message.sender,
+            message.sender_name,
+            message.from_me,
+            message.timestamp,
+            serde_json::to_string(&message.content).unwrap_or_default(),
+            status_rank(message.status),
+            message
+                .quoted
+                .as_ref()
+                .map(|quoted| serde_json::to_string(quoted).unwrap_or_default()),
+            serde_json::to_string(&message.reactions).unwrap_or_default(),
+            message.edited,
+            raw,
+            message.thumbnail.as_deref(),
+            serde_json::to_string(&message.mentions).unwrap_or_default(),
+            message.forwarded,
+            message.delivered_at,
+            message.read_at,
+            // An explicit failure still writes over a further state.
+            status_rank(Delivery::Failed),
+            message.history_order,
+        ])?;
         if matches!(message.content, Content::Image { motion: None, .. }) {
             self.connection
                 .execute(MARK_MOTION, params![message.chat, message.id])?;
@@ -2362,56 +2382,36 @@ impl Archive {
     /// chat's pictures and videos, its documents, and its text messages that
     /// hold a web link, each kind newest first and cut at `limit`.
     pub fn media_docs_links(&self, chat: &str, limit: usize) -> Result<Vec<Message>> {
-        let mut rows = self.rows_of_kind(chat, "IN ('image', 'video')", limit)?;
-        rows.extend(self.rows_of_kind(chat, "= 'document'", limit)?);
-        // Only text rows with a preview or an address that names its scheme
-        // or starts with `www.` are read: finding a bare domain the way the
-        // bubble underlines it would parse every text row of a long chat on
-        // the worker thread, so a bare domain without a preview is not
-        // listed. The bubble's parser then keeps the rows that do hold an
-        // address, and the reading stops at the newest `limit` of those, so
-        // text such as "http://x" never takes the place of an older link.
-        let sql = format!(
-            "SELECT {BARE_COLUMNS}
-             FROM messages
-             WHERE chat = ?1 AND json_valid(content)
-               AND json_extract(content, '$.kind') = 'text'
-               AND (json_extract(content, '$.preview') IS NOT NULL
-                    OR json_extract(content, '$.text') LIKE '%http://%'
-                    OR json_extract(content, '$.text') LIKE '%https://%'
-                    OR json_extract(content, '$.text') LIKE '%www.%')
-             ORDER BY timestamp DESC, rowid DESC"
-        );
-        let mut statement = self.connection.prepare(&sql)?;
-        let mut links = 0;
-        for row in statement.query_map(params![chat], searched_message)? {
-            let row = row?;
-            if !row.content.web_links().is_empty() {
-                rows.push(row);
-                links += 1;
-                if links == limit {
-                    break;
-                }
-            }
-        }
+        let mut rows = self.shared_rows(chat, "media", SEARCH_COLUMNS, limit, |_| true)?;
+        rows.extend(self.shared_rows(chat, "document", SEARCH_COLUMNS, limit, |_| true)?);
+        rows.extend(self.shared_rows(chat, "link", BARE_COLUMNS, limit, |row| {
+            !row.content.web_links().is_empty()
+        })?);
         rows.sort_by_key(|row| std::cmp::Reverse(row.timestamp));
         Ok(rows)
     }
 
-    /// One chat's newest messages whose content kind matches the SQL
-    /// comparison `kinds`, such as `= 'document'`.
-    fn rows_of_kind(&self, chat: &str, kinds: &str, limit: usize) -> Result<Vec<Message>> {
+    /// Reads one kind from the shared-content index, keeping only matching rows.
+    fn shared_rows(
+        &self,
+        chat: &str,
+        kind: &str,
+        columns: &str,
+        limit: usize,
+        keep: impl Fn(&Message) -> bool,
+    ) -> Result<Vec<Message>> {
         let sql = format!(
-            "SELECT {SEARCH_COLUMNS}
-             FROM messages
-             WHERE chat = ?1 AND json_valid(content)
-               AND json_extract(content, '$.kind') {kinds}
-             ORDER BY timestamp DESC, rowid DESC
-             LIMIT ?2"
+            "SELECT {columns}
+             FROM messages INDEXED BY messages_shared
+             WHERE chat = ?1 AND {SHARED_KIND} = ?2
+             ORDER BY timestamp DESC, rowid DESC"
         );
         let mut statement = self.connection.prepare(&sql)?;
-        let rows = statement.query_map(params![chat, limit as i64], searched_message)?;
-        rows.collect()
+        statement
+            .query_map(params![chat, kind], searched_message)?
+            .filter(|row| row.as_ref().map_or(true, &keep))
+            .take(limit)
+            .collect()
     }
 
     /// Searches visible message text, filenames, polls, contacts, and places,
@@ -8974,6 +8974,20 @@ mod media_path_tests {
             ids(archive.media_docs_links(chat, 2).expect("rows")),
             ["link"]
         );
+    }
+
+    #[test]
+    fn shared_index_tracks_a_link_when_its_message_changes() {
+        let archive = Archive::in_memory().expect("opens");
+        let chat = "1@s.whatsapp.net";
+        archive.ensure_chat(chat, "Ada").expect("chat");
+        let mut row = super::tests::message(chat, "edited", 10, false);
+        row.content = Content::text("see https://engine.rocks");
+        archive.insert_message(&row, None).expect("link stored");
+        assert_eq!(archive.media_docs_links(chat, 1).unwrap()[0].id, "edited");
+        row.content = Content::text("plain text now");
+        archive.insert_message(&row, None).expect("edit stored");
+        assert!(archive.media_docs_links(chat, 1).unwrap().is_empty());
     }
 
     #[test]
